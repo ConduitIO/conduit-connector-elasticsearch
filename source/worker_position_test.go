@@ -84,10 +84,14 @@ func TestWorker_PositionNotPublishedBeforeSend(t *testing.T) {
 	pos := NewPosition()
 	w := &Worker{index: "idx", ch: ch, position: pos, batchSize: 2}
 
+	// Built here, not in the goroutine: response fails the test on a bad
+	// fixture, and only the test goroutine may do that.
+	resp := response(t, "idx", 10, 20)
+
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		w.handleResponse(ctx, response(t, "idx", 10, 20))
+		w.handleResponse(ctx, resp)
 	}()
 
 	read := func() int64 {
@@ -147,9 +151,10 @@ func TestWorker_PositionNeverClaimsUnsentRecord(t *testing.T) {
 	done := make(chan struct{}, len(indexes))
 	for _, index := range indexes {
 		w := &Worker{index: index, ch: ch, position: pos, batchSize: perIndex}
+		resp := response(t, index, ids...) // on the test goroutine, see above
 		go func() {
 			defer func() { done <- struct{}{} }()
-			w.handleResponse(ctx, response(t, index, ids...))
+			w.handleResponse(ctx, resp)
 		}()
 	}
 

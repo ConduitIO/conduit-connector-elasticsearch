@@ -36,23 +36,26 @@ type Source struct {
 	client   elasticsearch.Client
 	position *Position
 
-	// ch carries records from the index workers to Read. It is assigned once,
-	// in Open, and never reassigned: with source batching on, the SDK's batch
-	// middleware reads through a goroutine of its own and does not join it
-	// before calling Teardown (conduit-connector-sdk v0.18.1, source_batch.go:
-	// Teardown closes its stop channel and tears the connector down without
-	// waiting for runRead to return). Setting this field in Teardown therefore
-	// raced with the Read that goroutine was in.
+	// ch carries records from the index workers to Read. Open assigns it, and
+	// Teardown must not: with source batching on, the SDK's batch middleware
+	// reads through a goroutine of its own and does not join it before calling
+	// Teardown (conduit-connector-sdk v0.18.1, source_batch.go: Teardown
+	// closes its stop channel and tears the connector down without waiting for
+	// runRead to return), so assigning this field in Teardown raced with the
+	// Read that goroutine was in. Teardown closes the channel instead, which
+	// is what wakes that Read.
 	ch chan opencdc.Record
 	// stop cancels the workers' context. Teardown calls it so that it is
 	// bounded even when the context Open was given is still alive (invariant
 	// 7); without it s.wg.Wait() depends on somebody else cancelling first.
 	stop context.CancelFunc
 	wg   *sync.WaitGroup
-	// closeOnce closes ch at most once: Teardown may run more than once, and
-	// may run without Open (Conduit validates a configuration with Configure
-	// followed by Teardown).
-	closeOnce sync.Once
+	// closeCh closes ch exactly once per Open, and is nil before the first
+	// one. It has to be per Open, not per Source: Open assigns a fresh channel
+	// on every call, so a guard living as long as the Source would skip the
+	// second channel on an Open, Teardown, Open, Teardown sequence and leave a
+	// Read blocked on it forever — a pipeline that neither delivers nor fails.
+	closeCh *sync.Once
 }
 
 // NewSource initialises a new source.
@@ -107,12 +110,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		return fmt.Errorf("server cannot be pinged: %w", err)
 	}
 
-	s.ch = make(chan opencdc.Record, s.config.BatchSize)
-	s.wg = &sync.WaitGroup{}
-
-	// The workers get a context Teardown can cancel itself, so waiting for
-	// them is bounded whatever the caller does with the one passed here.
-	ctx, s.stop = context.WithCancel(ctx)
+	ctx = s.prepareRead(ctx)
 
 	for index, sort := range s.config.Indexes {
 		s.wg.Add(1)
@@ -128,6 +126,22 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	}
 
 	return nil
+}
+
+// prepareRead sets up everything one Open cycle owns: the record channel, the
+// guard that closes it exactly once, the wait group the index workers register
+// on, and the context Teardown cancels them with. It returns that context.
+//
+// Every one of these is per Open, because Open assigns a new channel each
+// time. A guard or a wait group that outlived the cycle would make the second
+// Teardown of an Open, Teardown, Open, Teardown sequence a no-op against the
+// second channel.
+func (s *Source) prepareRead(ctx context.Context) context.Context {
+	s.ch = make(chan opencdc.Record, s.config.BatchSize)
+	s.closeCh = &sync.Once{}
+	s.wg = &sync.WaitGroup{}
+	ctx, s.stop = context.WithCancel(ctx)
+	return ctx
 }
 
 // Read returns the next record.
@@ -181,13 +195,13 @@ func (s *Source) Teardown(ctx context.Context) error {
 		s.wg.Wait()
 	}
 
-	// Closing wakes a Read still blocked on the channel. The field itself is
-	// never reassigned, see the comment on Source.ch; closing a channel
-	// another goroutine is receiving from is what close is for.
-	s.closeOnce.Do(func() {
-		if s.ch != nil {
-			close(s.ch)
-		}
-	})
+	// Closing wakes a Read still blocked on the channel; the field is not
+	// reassigned here, see the comment on Source.ch. The guard was made by
+	// this Open cycle's prepareRead, so it closes this cycle's channel and a
+	// later cycle gets its own. Both are nil before the first Open.
+	if s.closeCh != nil {
+		ch := s.ch
+		s.closeCh.Do(func() { close(ch) })
+	}
 	return nil
 }

@@ -17,26 +17,19 @@ package source
 import (
 	"context"
 	"errors"
-	"sync"
 	"testing"
 	"time"
-
-	"github.com/conduitio/conduit-commons/opencdc"
 )
 
-// opened wires a Source the way Open does, without an Elasticsearch server:
-// the record channel, the cancel function for the workers and the wait group
-// they are registered on. It also registers one goroutine that stands in for
-// an index worker, which only returns when its context is cancelled.
-func opened(t *testing.T, buffer int) (*Source, context.Context) {
+// openCycle runs the per-Open wiring of Open on s — prepareRead, the real one,
+// so the test cannot drift from it — without needing an Elasticsearch server,
+// and registers one goroutine that stands in for an index worker and returns
+// when its context is cancelled. It returns that context.
+func openCycle(t *testing.T, s *Source, buffer int) context.Context {
 	t.Helper()
 
-	s := &Source{position: NewPosition()}
-	s.ch = make(chan opencdc.Record, buffer)
-	s.wg = &sync.WaitGroup{}
-
-	workerCtx, stop := context.WithCancel(context.Background())
-	s.stop = stop
+	s.config.BatchSize = buffer
+	workerCtx := s.prepareRead(context.Background())
 
 	s.wg.Add(1)
 	go func() {
@@ -44,7 +37,15 @@ func opened(t *testing.T, buffer int) (*Source, context.Context) {
 		<-workerCtx.Done()
 	}()
 
-	return s, workerCtx
+	return workerCtx
+}
+
+// opened is openCycle on a fresh Source.
+func opened(t *testing.T, buffer int) (*Source, context.Context) {
+	t.Helper()
+
+	s := &Source{position: NewPosition()}
+	return s, openCycle(t, s, buffer)
 }
 
 // TestSource_TeardownWithoutOpen covers the configuration-validation path:
@@ -123,6 +124,58 @@ func TestSource_TeardownCancelsWorkers(t *testing.T) {
 	// The channel is closed, so a Read still blocked on it wakes up.
 	if _, ok := <-s.ch; ok {
 		t.Fatal("channel should be closed and empty")
+	}
+}
+
+// TestSource_ReopenTeardownWakesSecondRead covers Open, Teardown, Open,
+// Teardown on one Source. Open assigns a fresh channel every call, so the
+// guard that closes it has to belong to the Open cycle. A guard that lived as
+// long as the Source made the second Teardown a no-op: the second channel was
+// never closed and a Read blocked on it was never woken, which is a pipeline
+// that neither delivers nor fails. This test hangs without the fix.
+func TestSource_ReopenTeardownWakesSecondRead(t *testing.T) {
+	s := &Source{position: NewPosition()}
+
+	// First cycle, torn down normally.
+	first := openCycle(t, s, 1)
+	firstCh := s.ch
+	if err := s.Teardown(context.Background()); err != nil {
+		t.Fatalf("first Teardown: %v", err)
+	}
+	if _, ok := <-firstCh; ok {
+		t.Fatal("first channel should be closed and empty")
+	}
+	if first.Err() == nil {
+		t.Fatal("first Teardown did not cancel its workers")
+	}
+
+	// Second cycle: a Read is blocked on the new channel when Teardown runs.
+	openCycle(t, s, 1)
+	if s.ch == firstCh {
+		t.Fatal("the second Open reused the first channel")
+	}
+
+	readCtx, cancelRead := context.WithCancel(context.Background())
+	defer cancelRead()
+
+	reading := make(chan error, 1)
+	go func() {
+		_, err := s.Read(readCtx)
+		reading <- err
+	}()
+
+	if err := s.Teardown(context.Background()); err != nil {
+		t.Fatalf("second Teardown: %v", err)
+	}
+
+	select {
+	case err := <-reading:
+		// Woken by the close, with the read context still live.
+		if !errors.Is(err, ErrSourceTornDown) {
+			t.Fatalf("Read after the second Teardown: got %v, want ErrSourceTornDown", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the second Teardown left Read blocked: the channel was never closed")
 	}
 }
 
