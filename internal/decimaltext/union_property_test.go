@@ -176,58 +176,14 @@ func (g *schemaGen) value(t *genType) any {
 	panic(t.kind)
 }
 
-// commonsMisaligns reports whether t (a map value or array item when
-// underContainer) holds a union that the codec wraps, that is not a map value
-// or array item, and that has another union below it. commons' unwrap walk
-// steps through such a union with the wrapper still in place, and depending on
-// the branches it then leaves unions wrapped, drops a map key, or rejects the
-// record (ConduitIO/conduit-commons#312). The wrapped-but-unreached part is
-// what unionshape.go models and is covered by TestRender_CodecUnions; the
-// generator skips the whole class because the mangled data has no right
-// answer.
-func commonsMisaligns(t *genType, underContainer bool) bool {
-	switch t.kind {
-	case "record":
-		for _, f := range t.items {
-			if commonsMisaligns(f, false) {
-				return true
-			}
-		}
-	case "map", "array":
-		return commonsMisaligns(t.elem, true)
-	case "union":
-		wrappedByCodec := false
-		for _, b := range t.items {
-			if b.kind != "decimal" {
-				wrappedByCodec = true
-			}
-		}
-		for _, b := range t.items {
-			if !underContainer && wrappedByCodec && hasUnion(b) {
-				return true
-			}
-			if commonsMisaligns(b, underContainer) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func hasUnion(t *genType) bool {
-	if t.kind == "union" {
-		return true
-	}
-	if t.elem != nil && hasUnion(t.elem) {
-		return true
-	}
-	for _, i := range t.items {
-		if hasUnion(i) {
-			return true
-		}
-	}
-	return false
-}
+// A union the codec wraps, that is not a map value or array item, with
+// another union below it, used to be generated and then skipped: commons'
+// unwrap walk stepped through such a union with the wrapper still in place
+// and left unions wrapped, dropped a map key or rejected the record, so the
+// mangled data had no right answer (ConduitIO/conduit-commons#312).
+// conduit-commons v0.12.0 walks the schema and the value together and matches
+// every union to its own wrapper, so the class has a right answer and is
+// generated and checked like any other.
 
 // checkSelfDescribing fails on decimal text with another branch's scale, or
 // on a *big.Rat left in v, and counts fewest-digits fallbacks.
@@ -266,7 +222,7 @@ func checkSelfDescribing(t *testing.T, v any, path string, fallbacks *int) {
 // decimal must get the scale of the branch it was encoded with.
 func TestProperty_UnionShapes(t *testing.T) {
 	rng := rand.New(rand.NewPCG(propertySeed(t), 1)) //nolint:gosec // deterministic, replayable test input
-	iterations, checked, skipped, fallbacks := 1500, 0, 0, 0
+	iterations, checked, fallbacks := 1500, 0, 0
 	if testing.Short() {
 		iterations = 150
 	}
@@ -278,11 +234,6 @@ func TestProperty_UnionShapes(t *testing.T) {
 		}
 		text := `{"type":"record","name":"` + g.next() + `","fields":[{"name":"f","type":` + f.json + `}]}`
 		value := g.value(f)
-		if commonsMisaligns(f, false) {
-			skipped++
-			continue
-		}
-
 		sch := mustSchema(t, text)
 		encoded, err := avro.Config{}.Freeze().Marshal(sch, map[string]any{"f": value})
 		if err != nil {
@@ -308,8 +259,8 @@ func TestProperty_UnionShapes(t *testing.T) {
 			t.Fatalf("iteration %d\nschema  %s\ndecoded %#v", i, text, decoded)
 		}
 	}
-	t.Logf("%d of %d schemas decoded and checked, %d skipped (commons misaligns), %d decimals fell back to fewest digits",
-		checked, iterations, skipped, fallbacks)
+	t.Logf("%d of %d schemas decoded and checked, %d decimals fell back to fewest digits",
+		checked, iterations, fallbacks)
 	if checked < iterations/2 {
 		t.Fatalf("only %d of %d schemas decoded; the generator drifted", checked, iterations)
 	}

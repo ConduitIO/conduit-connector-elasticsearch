@@ -326,10 +326,11 @@ func negZero() float64 {
 
 // acceptedChange is a difference from the frozen hamba/avro result that was
 // reviewed and accepted (DeVaris, 2026-10-15). In the frozen value of field
-// ("decoded", "bulk", "decodeError" or "writeError") every occurrence of from
-// is replaced with to before comparing; from must occur, so each entry pins
-// the old value as well as the new one, and a change cannot spread to another
-// case or field without failing the test.
+// ("decoded", "bulk", "decodeError", "writeError", "encodeError" or
+// "payloadAvro") every occurrence of from is replaced with to before
+// comparing; from must occur, so each entry pins the old value as well as the
+// new one, and a change cannot spread to another case or field without
+// failing the test.
 type acceptedChange struct {
 	field    string
 	from, to string
@@ -400,6 +401,26 @@ var acceptedChanges = map[string][]acceptedChange{
 		"could not unmarshal from avro: opencdc.StructuredData: unexpected EOF",
 		"could not unmarshal from avro: avro input ends before the value is complete (2 bytes): opencdc.StructuredData: unexpected EOF",
 	),
+	// conduit-commons v0.12.0 rewrote union wrapping as a walk of the schema
+	// and the value together (schema/avro/union_wrap.go, the BeforeMarshal
+	// half of the #312 fix). A plain record value for a nullable union now
+	// resolves to the single non-null branch, where it used to be read as a
+	// wrapper whose one key had to name a branch: {"f":{"a":1}} against
+	// ["null", inner] took "a" for a branch name and failed. It now encodes
+	// to union index 1 then int 1, the two bytes 0x02 0x02.
+	//
+	// The rest of the case is not compared: runDestinationCase stops after
+	// the encode when the frozen fixture has an encode error, and the frozen
+	// fixture has no bytes of its own to compare a document against. Nullable
+	// records are exercised end to end in internal/decimaltext.
+	"nullable-record": {
+		{
+			"encodeError",
+			"failed to marshal data with schema equivalence.nullable-record.payload:1 (id: 35): could not marshal into avro: f: avro: unknown union type a",
+			"",
+		},
+		{"payloadAvro", "", "AgI="},
+	},
 	// The codec now wraps the field-level marshal error.
 	"map-int-keys": {{
 		"encodeError",
@@ -443,6 +464,8 @@ func applyAccepted(t *testing.T, w *destinationFixture) {
 			f = &w.WriteError
 		case "encodeError":
 			f = &w.EncodeError
+		case "payloadAvro":
+			f = &w.PayloadAvro
 		default:
 			t.Fatalf("%s: unknown field %q in acceptedChanges", w.Name, c.field)
 		}
@@ -633,13 +656,8 @@ func compareDestination(t *testing.T, cases []destinationCase, wantDst map[strin
 			continue
 		}
 		delete(wantDst, g.Name)
-		compareField(t, g.Name, "schema", w.Schema, g.Schema)
-		if unorderedCases[g.Name] {
-			compareField(t, g.Name, "decoded fresh encoding", w.Decoded, g.FreshDecoded)
-		} else {
-			compareField(t, g.Name, "payload Avro bytes", w.PayloadAvro, g.PayloadAvro)
-		}
-		compareField(t, g.Name, "key Avro bytes", w.KeyAvro, g.KeyAvro)
+		// The accepted changes are applied before any comparison: one of them
+		// covers the encoded payload bytes.
 		if applyChanges {
 			applyAccepted(t, &w)
 			if r, ok := strictRejects[g.Name]; ok {
@@ -650,6 +668,13 @@ func compareDestination(t *testing.T, cases []destinationCase, wantDst map[strin
 				w.WriteError = r.writeError
 			}
 		}
+		compareField(t, g.Name, "schema", w.Schema, g.Schema)
+		if unorderedCases[g.Name] {
+			compareField(t, g.Name, "decoded fresh encoding", w.Decoded, g.FreshDecoded)
+		} else {
+			compareField(t, g.Name, "payload Avro bytes", w.PayloadAvro, g.PayloadAvro)
+		}
+		compareField(t, g.Name, "key Avro bytes", w.KeyAvro, g.KeyAvro)
 		compareField(t, g.Name, "encode error", w.EncodeError, g.EncodeError)
 		if c, ok := decimalChange[g.Name]; ok {
 			if !strings.Contains(w.Bulk, c.docFrom) {

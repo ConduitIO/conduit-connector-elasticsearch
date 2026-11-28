@@ -181,6 +181,11 @@ func render(v any, sch avro.Schema, at position, path string) (any, error) {
 // value is rendered with the only branch of its shape, or without a schema
 // when there are two (two record branches), so its decimals get the fewest
 // exact digits.
+//
+// A union's branch value is rendered at the root position, wrapper or not:
+// commons gives it posTop (schema/avro/union_unwrap.go, unwrapUnion) and the
+// branch's own fields, items and values take their positions from the branch
+// type, which is what child does.
 func renderUnion(v any, u *avro.UnionSchema, at position, path string) (any, error) {
 	if !Contains(v) {
 		return v, nil
@@ -188,7 +193,7 @@ func renderUnion(v any, u *avro.UnionSchema, at position, path string) (any, err
 	if wrapped(u, at) {
 		if w, ok := v.(map[string]any); ok && len(w) == 1 {
 			for name, inner := range w {
-				r, err := render(inner, branchNamed(u, name), at.throughUnion(u), path)
+				r, err := render(inner, branchNamed(u, name), root, path)
 				if err != nil {
 					return nil, err
 				}
@@ -196,9 +201,9 @@ func renderUnion(v any, u *avro.UnionSchema, at position, path string) (any, err
 			}
 		}
 		// Not the shape the rules predict: render without a schema.
-		return render(v, nil, at.throughUnion(u), path)
+		return render(v, nil, root, path)
 	}
-	inner := at.throughUnion(u)
+	inner := root
 	switch v := v.(type) {
 	case *big.Rat:
 		return renderRat(v, u, path)
