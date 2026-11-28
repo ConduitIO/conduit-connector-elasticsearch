@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -24,14 +25,34 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
+// ErrSourceTornDown is returned by Read once Teardown has closed the record
+// channel and the context it was reading with is still live.
+var ErrSourceTornDown = errors.New("source is torn down")
+
 type Source struct {
 	sdk.UnimplementedSource
 
 	config   Config
 	client   elasticsearch.Client
 	position *Position
-	ch       chan opencdc.Record
-	wg       *sync.WaitGroup
+
+	// ch carries records from the index workers to Read. It is assigned once,
+	// in Open, and never reassigned: with source batching on, the SDK's batch
+	// middleware reads through a goroutine of its own and does not join it
+	// before calling Teardown (conduit-connector-sdk v0.18.1, source_batch.go:
+	// Teardown closes its stop channel and tears the connector down without
+	// waiting for runRead to return). Setting this field in Teardown therefore
+	// raced with the Read that goroutine was in.
+	ch chan opencdc.Record
+	// stop cancels the workers' context. Teardown calls it so that it is
+	// bounded even when the context Open was given is still alive (invariant
+	// 7); without it s.wg.Wait() depends on somebody else cancelling first.
+	stop context.CancelFunc
+	wg   *sync.WaitGroup
+	// closeOnce closes ch at most once: Teardown may run more than once, and
+	// may run without Open (Conduit validates a configuration with Configure
+	// followed by Teardown).
+	closeOnce sync.Once
 }
 
 // NewSource initialises a new source.
@@ -89,6 +110,10 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	s.ch = make(chan opencdc.Record, s.config.BatchSize)
 	s.wg = &sync.WaitGroup{}
 
+	// The workers get a context Teardown can cancel itself, so waiting for
+	// them is bounded whatever the caller does with the one passed here.
+	ctx, s.stop = context.WithCancel(ctx)
+
 	for index, sort := range s.config.Indexes {
 		s.wg.Add(1)
 		var init bool
@@ -118,7 +143,14 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 		return opencdc.Record{}, ctx.Err()
 	case record, ok := <-s.ch:
 		if !ok {
-			return opencdc.Record{}, fmt.Errorf("error reading data")
+			// Only Teardown closes the channel, and only after the workers
+			// have stopped. Report the cancellation rather than a read
+			// failure: the SDK's batch collector stashes a connector error and
+			// hands it to the engine, and a graceful stop is not one.
+			if err := ctx.Err(); err != nil {
+				return opencdc.Record{}, err
+			}
+			return opencdc.Record{}, ErrSourceTornDown
 		}
 		return record, nil
 	}
@@ -130,14 +162,32 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 	return nil
 }
 
-// Teardown gracefully shutdown connector.
+// Teardown stops the index workers and closes the record channel. It is safe
+// to call without Open, which is what Conduit does when it validates a
+// configuration (Configure, then Teardown), and safe to call more than once.
+//
+// Records still buffered on the channel, and the ones the SDK read but did not
+// hand to the engine, are dropped unacked and read again after a restart
+// (invariant 3, at-least-once).
 func (s *Source) Teardown(ctx context.Context) error {
 	sdk.Logger(ctx).Info().Msg("Tearing down the ElasticSearch Source")
-	// wait for goroutines to finish
-	s.wg.Wait()
-	// close the read channel for write
-	close(s.ch)
-	// reset read channel to nil, to avoid reading buffered records
-	s.ch = nil
+
+	// Cancel first: the workers exit on their context, and without this the
+	// wait below would hang whenever the caller keeps Open's context alive.
+	if s.stop != nil {
+		s.stop()
+	}
+	if s.wg != nil {
+		s.wg.Wait()
+	}
+
+	// Closing wakes a Read still blocked on the channel. The field itself is
+	// never reassigned, see the comment on Source.ch; closing a channel
+	// another goroutine is receiving from is what close is for.
+	s.closeOnce.Do(func() {
+		if s.ch != nil {
+			close(s.ch)
+		}
+	})
 	return nil
 }
