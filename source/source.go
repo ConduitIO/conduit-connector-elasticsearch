@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -24,14 +25,37 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
+// ErrSourceTornDown is returned by Read once Teardown has closed the record
+// channel and the context it was reading with is still live.
+var ErrSourceTornDown = errors.New("source is torn down")
+
 type Source struct {
 	sdk.UnimplementedSource
 
 	config   Config
 	client   elasticsearch.Client
 	position *Position
-	ch       chan opencdc.Record
-	wg       *sync.WaitGroup
+
+	// ch carries records from the index workers to Read. Open assigns it, and
+	// Teardown must not: with source batching on, the SDK's batch middleware
+	// reads through a goroutine of its own and does not join it before calling
+	// Teardown (conduit-connector-sdk v0.18.1, source_batch.go: Teardown
+	// closes its stop channel and tears the connector down without waiting for
+	// runRead to return), so assigning this field in Teardown raced with the
+	// Read that goroutine was in. Teardown closes the channel instead, which
+	// is what wakes that Read.
+	ch chan opencdc.Record
+	// stop cancels the workers' context. Teardown calls it so that it is
+	// bounded even when the context Open was given is still alive (invariant
+	// 7); without it s.wg.Wait() depends on somebody else cancelling first.
+	stop context.CancelFunc
+	wg   *sync.WaitGroup
+	// closeCh closes ch exactly once per Open, and is nil before the first
+	// one. It has to be per Open, not per Source: Open assigns a fresh channel
+	// on every call, so a guard living as long as the Source would skip the
+	// second channel on an Open, Teardown, Open, Teardown sequence and leave a
+	// Read blocked on it forever — a pipeline that neither delivers nor fails.
+	closeCh *sync.Once
 }
 
 // NewSource initialises a new source.
@@ -86,8 +110,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		return fmt.Errorf("server cannot be pinged: %w", err)
 	}
 
-	s.ch = make(chan opencdc.Record, s.config.BatchSize)
-	s.wg = &sync.WaitGroup{}
+	ctx = s.prepareRead(ctx)
 
 	for index, sort := range s.config.Indexes {
 		s.wg.Add(1)
@@ -105,6 +128,22 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 	return nil
 }
 
+// prepareRead sets up everything one Open cycle owns: the record channel, the
+// guard that closes it exactly once, the wait group the index workers register
+// on, and the context Teardown cancels them with. It returns that context.
+//
+// Every one of these is per Open, because Open assigns a new channel each
+// time. A guard or a wait group that outlived the cycle would make the second
+// Teardown of an Open, Teardown, Open, Teardown sequence a no-op against the
+// second channel.
+func (s *Source) prepareRead(ctx context.Context) context.Context {
+	s.ch = make(chan opencdc.Record, s.config.BatchSize)
+	s.closeCh = &sync.Once{}
+	s.wg = &sync.WaitGroup{}
+	ctx, s.stop = context.WithCancel(ctx)
+	return ctx
+}
+
 // Read returns the next record.
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	sdk.Logger(ctx).Debug().Msg("Reading a record from ElasticSearch Source...")
@@ -118,7 +157,14 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 		return opencdc.Record{}, ctx.Err()
 	case record, ok := <-s.ch:
 		if !ok {
-			return opencdc.Record{}, fmt.Errorf("error reading data")
+			// Only Teardown closes the channel, and only after the workers
+			// have stopped. Report the cancellation rather than a read
+			// failure: the SDK's batch collector stashes a connector error and
+			// hands it to the engine, and a graceful stop is not one.
+			if err := ctx.Err(); err != nil {
+				return opencdc.Record{}, err
+			}
+			return opencdc.Record{}, ErrSourceTornDown
 		}
 		return record, nil
 	}
@@ -130,14 +176,32 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 	return nil
 }
 
-// Teardown gracefully shutdown connector.
+// Teardown stops the index workers and closes the record channel. It is safe
+// to call without Open, which is what Conduit does when it validates a
+// configuration (Configure, then Teardown), and safe to call more than once.
+//
+// Records still buffered on the channel, and the ones the SDK read but did not
+// hand to the engine, are dropped unacked and read again after a restart
+// (invariant 3, at-least-once).
 func (s *Source) Teardown(ctx context.Context) error {
 	sdk.Logger(ctx).Info().Msg("Tearing down the ElasticSearch Source")
-	// wait for goroutines to finish
-	s.wg.Wait()
-	// close the read channel for write
-	close(s.ch)
-	// reset read channel to nil, to avoid reading buffered records
-	s.ch = nil
+
+	// Cancel first: the workers exit on their context, and without this the
+	// wait below would hang whenever the caller keeps Open's context alive.
+	if s.stop != nil {
+		s.stop()
+	}
+	if s.wg != nil {
+		s.wg.Wait()
+	}
+
+	// Closing wakes a Read still blocked on the channel; the field is not
+	// reassigned here, see the comment on Source.ch. The guard was made by
+	// this Open cycle's prepareRead, so it closes this cycle's channel and a
+	// later cycle gets its own. Both are nil before the first Open.
+	if s.closeCh != nil {
+		ch := s.ch
+		s.closeCh.Do(func() { close(ch) })
+	}
 	return nil
 }

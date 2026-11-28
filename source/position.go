@@ -23,6 +23,16 @@ import (
 )
 
 // Position represents position of a document in an index.
+//
+// One Position is shared by every index worker, and it holds only the
+// positions of records already handed to the source channel. A record's own
+// position is a snapshot of it with that record's index advanced
+// ([Position.snapshotWith]), so a position never claims progress for a record
+// that has not been sent yet. Invariant 2 and 3: the channel is FIFO, so every
+// record a snapshot accounts for is ordered before the record carrying it and
+// is acked before it; the engine can therefore persist any record's position
+// without skipping another index's record. See the comment in
+// Worker.handleResponse.
 type Position struct {
 	mu             sync.Mutex
 	IndexPositions map[string]int64 `json:"indexPositions"`
@@ -49,6 +59,11 @@ func ParseSDKPosition(position opencdc.Position) (*Position, error) {
 }
 
 // marshal marshals Position and returns opencdc.Position or an error.
+//
+// This is the whole shared position, which is not what a record carries: a
+// worker builds a record's position with [Position.snapshotWith] so it cannot
+// claim another index's record that has not been sent. Do not use this to
+// position a record.
 func (p *Position) marshal() (opencdc.Position, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -59,9 +74,34 @@ func (p *Position) marshal() (opencdc.Position, error) {
 	return positionBytes, nil
 }
 
-// update updates an index position in the source position.
+// update updates an index position in the source position. A worker calls it
+// only after the record has been handed to the source channel, so the shared
+// position never runs ahead of what was sent.
 func (p *Position) update(index string, lastRecordSortID int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.IndexPositions[index] = lastRecordSortID
+}
+
+// snapshotWith marshals the position a record of index gets: the positions of
+// the records already sent, with index advanced to lastRecordSortID. Taking
+// the copy and setting the entry under one lock is what makes the result a
+// position of this record and nothing newer; marshalling the shared position
+// after updating it would let another index's concurrent update, for a record
+// still waiting to be sent, into this record's position, and acking this
+// record would then skip that one.
+func (p *Position) snapshotWith(index string, lastRecordSortID int64) (opencdc.Position, error) {
+	p.mu.Lock()
+	snapshot := &Position{IndexPositions: make(map[string]int64, len(p.IndexPositions)+1)}
+	for i, id := range p.IndexPositions {
+		snapshot.IndexPositions[i] = id
+	}
+	snapshot.IndexPositions[index] = lastRecordSortID
+	p.mu.Unlock()
+
+	positionBytes, err := json.Marshal(snapshot)
+	if err != nil {
+		return nil, fmt.Errorf("marshal position: %w", err)
+	}
+	return positionBytes, nil
 }

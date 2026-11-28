@@ -106,9 +106,13 @@ func TestRender_CodecUnions(t *testing.T) {
 			name: "review: nullable map with key map", typ: `["null",{"type":"map","values":` + d2 + `}]`,
 			value: map[string]any{"map": map[string]any{"map": r()}}, want: `{"map":"1.50"}`,
 		},
+		// Both nested-nullable-record cases changed with conduit-commons
+		// v0.12.0: the schema-and-value walk reaches the inner nullable record
+		// and unwraps it too (#312), where the old path walk left its wrapper
+		// in place. The inner decimal therefore keeps its own scale.
 		{
 			name: "nullable record in a nullable record", typ: `["null",{"type":"record","name":"o","fields":[{"name":"g","type":["null",{"type":"record","name":"in","fields":[{"name":"x","type":` + d2 + `}]}]}]}]`,
-			value: map[string]any{"o": map[string]any{"g": map[string]any{"in": map[string]any{"x": r()}}}}, want: `{"g":{"in":{"x":"1.50"}}}`,
+			value: map[string]any{"o": map[string]any{"g": map[string]any{"in": map[string]any{"x": r()}}}}, want: `{"g":{"x":"1.50"}}`,
 		},
 		{
 			name: "nullable record field inside an array-of-union item", typ: `{"type":"array","items":["null",{"type":"array","items":"int"},{"type":"record","name":"it","fields":[{"name":"g","type":["null",{"type":"record","name":"in2","fields":[{"name":"x","type":` + d2 + `}]}]}]}]}`,
@@ -120,7 +124,7 @@ func TestRender_CodecUnions(t *testing.T) {
 		},
 		{
 			name: "nullable record inside a multi-branch record union", typ: `["null",{"type":"record","name":"ra","fields":[{"name":"g","type":["null",{"type":"record","name":"in3","fields":[{"name":"x","type":` + d2 + `}]}]}]},{"type":"record","name":"rb","fields":[{"name":"y","type":"int"}]}]`,
-			value: map[string]any{"ra": map[string]any{"g": map[string]any{"in3": map[string]any{"x": r()}}}}, want: `{"ra":{"g":{"in3":{"x":"1.50"}}}}`,
+			value: map[string]any{"ra": map[string]any{"g": map[string]any{"in3": map[string]any{"x": r()}}}}, want: `{"ra":{"g":{"x":"1.50"}}}`,
 		},
 	}
 	for _, tt := range tests {

@@ -104,6 +104,49 @@ ElasticSearch source connector allows you to move data from multiple Elasticsear
 | `batchSize`               | The number of items to fetch from an index. The minimum value is `1`, maximum value is `10000`.                                                          | `false`                                               | `"1000"` |
 | `pollingPeriod`                | The duration for polling the search api for fetching new records. | `false`                                               | `"5s"` |
 | `retries`                | The maximum number of retries of failed operations. The minimum value is `0` which disabled retry logic. The maximum value is `255`. Note that the higher value, the longer it may take to process retries, as a result, ingest next operations. | `false`                                               | `"0"` |
+| `sdk.batch.size`         | Maximum number of records the source hands to Conduit per read. Default `100`. Set to `0` together with `sdk.batch.delay` to go back to one record per read.                                                                                      | `false`                                               | `"100"` |
+| `sdk.batch.delay`        | Maximum delay before an incomplete batch is read from the source. Default `0`, which means no delay: the batch is whatever is already queued.                                                                                                     | `false`                                               | `"0"` |
+
+## Source batching
+
+Since v0.7.0 the source hands Conduit up to `sdk.batch.size` records (default
+100) per read instead of one, which amortizes the per-read round trip through
+the engine. With `sdk.batch.delay` at 0 — the default — the batch is *adaptive*:
+the SDK blocks for the first record, takes whatever is already queued up to the
+size, and returns without waiting on a timer. A busy pipeline therefore gets
+full batches and an index that gains a few documents per poll gets small
+batches with no added delay. Setting `sdk.batch.delay` above 0 switches to a
+fixed window: a batch is returned when it is full or when the delay, started at
+the first record, expires.
+
+Two batch sizes are in play and they are independent:
+
+- `batchSize` (default 1000) is how many hits one Elasticsearch search
+  request fetches per index, and the size of the channel those hits wait on.
+- `sdk.batch.size` (default 100) is how many of those queued records go to
+  Conduit per read.
+
+Costs of the default, per source:
+
+- **Latency.** Nothing is added by the collector itself. A record waits behind
+  the records queued ahead of it, which is bounded by the SDK read-ahead plus
+  one batch in the engine. `conduit_pipeline_execution_duration_seconds` is
+  measured from the record's `readAt`, so latency panels move up by that
+  queueing after this upgrade even though no record is slower to arrive.
+- **Memory.** About three times `sdk.batch.size` records, on top of the
+  `batchSize` hits the workers already buffer.
+- **Crash replay.** Unchanged in kind: the source is at-least-once, and a
+  restart re-reads everything after the last persisted position. A batch means
+  the engine persists one position per batch rather than per record, so the
+  replay window after a crash is wider by up to one batch. Records the SDK read
+  but did not hand over are never acked and are simply read again.
+
+To turn batching off for a pipeline, set **both** parameters to 0; with only
+`sdk.batch.delay` at 0 the source keeps the default batch, and with only
+`sdk.batch.size` at 0 the delay still applies with a size the SDK picks. The
+SDK logs a warning with a stable code (`sdk.batch.size_defaulted`,
+`sdk.batch.unbounded_wait`, `sdk.batch.drain_semantics_pending`) for the
+combinations that do not mean what they look like.
 
 The record key is `{"id": "<document id>"}` as structured data. `sdk.schema.extract.key.enabled` defaults to `false` for this source: up to v0.4.1 the SDK never ran key schema extraction for it, so keys were never Avro-encoded, and the default keeps that. Set it to `true` to have the key encoded with an Avro schema registered under `<index>.key`.
 

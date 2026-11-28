@@ -16,27 +16,31 @@ package decimaltext
 
 // Which union values reach the destination wrapped as
 // {"<branch full name>": value} and which come back plain is decided by two
-// layers, mirrored here from github.com/iskorotkov/avro/v2 v2.34.0 and
-// github.com/conduitio/conduit-commons v0.8.0 (schema/avro/union.go):
+// layers, mirrored here from github.com/iskorotkov/avro/v2 v2.35.0 and
+// github.com/conduitio/conduit-commons v0.12.1 (schema/avro/union_unwrap.go):
 //
 //  1. The codec decodes a union into any as a plain value when every branch
 //     resolves to a registered Go type (null, the primitives and their
 //     registered logical types, such as bytes.decimal). If any branch does
 //     not (a record, enum, fixed, map or array), every non-null value is
 //     wrapped.
-//  2. commons' AfterUnmarshal then unwraps, from wrappers collected before
-//     any is removed:
-//     - the values of a map whose value union has a map or array branch
-//       (isMapUnion), and the items of an array whose item union does
-//       (isArrayUnion);
+//  2. commons' AfterUnmarshal then unwraps, by position (unwrapsAt):
 //     - a union of null and one other type (isNullUnion) as a record field
-//       or as map values.
-//     It finds those positions by walking the decoded value along the
-//     schema. The walk steps through a union that is a map value or array
-//     item by taking the wrapper's single entry, and passes any other
-//     union's value through unchanged, so it cannot see inside a value that
-//     was still wrapped there: positions below such a union keep their
-//     wrappers.
+//       or as a map value;
+//     - a union with a map or array branch (unionHasContainer) as a map
+//       value or an array item;
+//     - never at the top of the value.
+//     It walks the schema and the value together, so every union is matched
+//     to its own wrapper at any depth: it descends into a branch value that
+//     stays wrapped, and the positions below such a union are unwrapped by
+//     the same rules as anywhere else.
+//
+// Before commons v0.12.0 the walk precomputed schema paths and stepped over
+// the wrapper of a union that was not an array item or map value, so every
+// position below it was one level off and kept its wrapper
+// (ConduitIO/conduit-commons#312, fixed in v0.12.0 by the schema-and-value
+// walk). This file modelled that offset with a "reached" flag; the flag is
+// gone with the bug.
 //
 // Getting this wrong only costs padding or picks another branch's scale; the
 // text stays exact. The tests in codec_union_test.go decode real codec output
@@ -53,38 +57,26 @@ const (
 	arrayItem
 )
 
-// position is where a value sits: what kind of container holds it, and
-// whether commons' walk reaches it.
+// position is where a value sits: what kind of container holds it. It carries
+// nothing else now that commons reaches every position; collapsing it into
+// positionKind is a tidy-up for its own change, not this one.
 type position struct {
 	kind positionKind
-	// reached is false below a union whose value the walk cannot see into.
-	reached bool
 }
 
-var root = position{kind: top, reached: true}
+var root = position{kind: top}
 
-// child is the position of the entries of a container at p.
-func (p position) child(kind positionKind) position {
-	return position{kind: kind, reached: p.reached}
-}
-
-// throughUnion is the position of a union's branch value, as seen by the
-// containers inside it.
-func (p position) throughUnion(u *avro.UnionSchema) position {
-	if p.kind != mapValue && p.kind != arrayItem && !resolvable(u) {
-		// commons' walk passed the wrapper through as the branch value.
-		p.reached = false
-	}
-	return p
+// child is the position of the entries of a container at p. The container's
+// own position does not enter into it: each of the four kinds is unwrapped by
+// its own rule, wherever it sits.
+func (position) child(kind positionKind) position {
+	return position{kind: kind}
 }
 
 // wrapped reports whether a non-null value of u at p is still a wrapper.
 func wrapped(u *avro.UnionSchema, at position) bool {
 	if resolvable(u) {
 		return false // the codec returned it plain
-	}
-	if !at.reached {
-		return true
 	}
 	switch at.kind {
 	case mapValue:
