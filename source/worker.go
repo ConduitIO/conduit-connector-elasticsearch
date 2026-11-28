@@ -145,9 +145,16 @@ func (w *Worker) handleResponse(ctx context.Context, response *api.SearchRespons
 			continue
 		}
 
-		w.position.update(hit.Index, hit.Sort[0])
-
-		sdkPosition, err := w.position.marshal()
+		// Invariant 3: the position this record carries accounts for the
+		// records already sent plus this one, and the shared position is
+		// advanced only once the send below succeeded. Marshalling the shared
+		// position after updating it let a concurrent worker's update, for a
+		// record still blocked on the send, into this record's position; the
+		// engine persisting this record's position then resumed that index
+		// past a record it never received. With the SDK's default source
+		// batching the engine persists one position per batch, which made the
+		// window wider, but the skip was there at one record per read too.
+		sdkPosition, err := w.position.snapshotWith(hit.Index, hit.Sort[0])
 		if err != nil {
 			sdk.Logger(ctx).Err(err).Msg("error marshal position")
 			continue
@@ -161,6 +168,11 @@ func (w *Worker) handleResponse(ctx context.Context, response *api.SearchRespons
 		select {
 		case w.ch <- record:
 			w.lastRecordSortID = hit.Sort[0]
+			// The record is on the channel, so it is ordered before anything
+			// another worker sends from here on: publishing it to the shared
+			// position cannot make another record's position claim a record
+			// that was not sent.
+			w.position.update(hit.Index, hit.Sort[0])
 
 		case <-ctx.Done():
 			sdk.Logger(ctx).Debug().Msg("worker shutting down...")
