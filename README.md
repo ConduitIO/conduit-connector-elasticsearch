@@ -2,7 +2,7 @@
 
 ## General
 The Elasticsearch plugin is one of [Conduit](https://github.com/ConduitIO/conduit) plugins.
-It currently provides only destination Elasticsearch connector, allowing for using it as a destination in a Conduit pipeline.
+It provides a source and a destination Elasticsearch connector, so Elasticsearch can be used as either end of a Conduit pipeline.
 
 ## How to build it
 Run `make`.
@@ -11,12 +11,14 @@ Run `make`.
 
 The Destination connector stores data in given index.
 When Record has Key value set, then it is used as a Document ID.
-Moreover, when Record has `action` entry in the Metadata, then action specified there is respected. Supported actions:
-- `insert` when Record.Key is missing: stores a new Document without ID.
-- `update`: stores or updates (upsert) a Document with ID. Default case when `action` is not set but Record.Key is set.
-- `delete`: deletes a Document by its Record.Key.
+What the destination does with a record depends on `Record.Operation` and on whether `Record.Key` is set:
 
-For any other action a warning entry is added to log and Record is skipped.
+- Key is missing: the record is written as a new Document without ID (a create), whatever its operation. **Known bug: a `delete` (or `update`) record without a key is currently written as a new document and nothing is deleted or updated.** This is not intended behaviour; see [#188](https://github.com/ConduitIO/conduit-connector-elasticsearch/issues/188). Until it is fixed, make sure every record reaching this destination has a key.
+- `create`, `update` and `snapshot` with a key: stores or updates (upsert) a Document with that ID.
+- `delete` with a key: deletes the Document with that ID.
+- Any other operation: the write fails with an `operation ... not supported` error.
+
+The destination does not read an `action` entry from the record metadata.
 
 ## Configuration Options
 
@@ -26,8 +28,8 @@ For any other action a warning entry is added to log and Record is skipped.
 | `host`                   | The Elasticsearch host and port (e.g.: http://127.0.0.1:9200).                                                                                                                                                                                   | `true`                                               |          |
 | `username`               | [v: 5, 6, 7, 8] The username for HTTP Basic Authentication.                                                                                                                                                                                      | `false`                                              |          |
 | `password`               | [v: 5, 6, 7, 8] The password for HTTP Basic Authentication.                                                                                                                                                                                      | `true` when username was provided, `false` otherwise |          |
-| `cloudId`                | [v: 6, 7, 8] Endpoint for the Elastic Service (https://elastic.co/cloud).                                                                                                                                                                        | `false`                                              |          |
-| `apiKey`                 | [v: 6, 7, 8] Base64-encoded token for authorization; if set, overrides username/password and service token.                                                                                                                                      | `false`                                              |          |
+| `cloudID`                | [v: 6, 7, 8] Endpoint for the Elastic Service (https://elastic.co/cloud).                                                                                                                                                                        | `false`                                              |          |
+| `APIKey`                 | [v: 6, 7, 8] Base64-encoded token for authorization; if set, overrides username/password and service token.                                                                                                                                      | `false`                                              |          |
 | `serviceToken`           | [v: 7, 8] Service token for authorization; if set, overrides username/password.                                                                                                                                                                  | `false`                                              |          |
 | `certificateFingerprint` | [v: 7, 8] SHA256 hex fingerprint given by Elasticsearch on first launch.                                                                                                                                                                         | `false`                                              |          |
 | `index`                  | Index name. It can contain a Go template that will be executed for each record to determine the index. By default, the index is the value of the opencdc.collection metadata field.                                                             | `false`                                               | {{ index .Metadata \"opencdc.collection\" }} |
@@ -95,8 +97,8 @@ ElasticSearch source connector allows you to move data from multiple Elasticsear
 | `host`                   | The Elasticsearch host and port (e.g.: http://127.0.0.1:9200).                                                                                                                                                                                   | `true`                                               |          |
 | `username`               | [v: 5, 6, 7, 8] The username for HTTP Basic Authentication.                                                                                                                                                                                      | `false`                                              |          |
 | `password`               | [v: 5, 6, 7, 8] The password for HTTP Basic Authentication.                                                                                                                                                                                      | `true` when username was provided, `false` otherwise |          |
-| `cloudId`                | [v: 6, 7, 8] Endpoint for the Elastic Service (https://elastic.co/cloud).                                                                                                                                                                        | `false`                                              |          |
-| `apiKey`                 | [v: 6, 7, 8] Base64-encoded token for authorization; if set, overrides username/password and service token.                                                                                                                                      | `false`                                              |          |
+| `cloudID`                | [v: 6, 7, 8] Endpoint for the Elastic Service (https://elastic.co/cloud).                                                                                                                                                                        | `false`                                              |          |
+| `APIKey`                 | [v: 6, 7, 8] Base64-encoded token for authorization; if set, overrides username/password and service token.                                                                                                                                      | `false`                                              |          |
 | `serviceToken`           | [v: 7, 8] Service token for authorization; if set, overrides username/password.                                                                                                                                                                  | `false`                                              |          |
 | `certificateFingerprint` | [v: 7, 8] SHA256 hex fingerprint given by Elasticsearch on first launch.                                                                                                                                                                         | `false`                                              |          |
 | `indexes.*.sortBy`                  | The sortby field for each index to be used by elasticsearch search api.(A field must be specified for v5, v6 as it does not support sorting using the default `_seq_no`)                                                                                                                                                                                                       | `false`                                               |    `_seq_no`      |
