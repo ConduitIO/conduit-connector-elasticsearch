@@ -13,7 +13,7 @@ The Destination connector stores data in given index.
 When Record has Key value set, then it is used as a Document ID.
 What the destination does with a record depends on `Record.Operation` and on whether `Record.Key` is set:
 
-- Key is missing, any operation: stores a new Document without ID (a create). This includes `delete` records: **a delete without a key is written as a new document, it does not delete anything.** Use a source that sets record keys.
+- Key is missing: the record is written as a new Document without ID (a create), whatever its operation. **Known bug: a `delete` (or `update`) record without a key is currently written as a new document and nothing is deleted or updated.** This is not intended behaviour; see [#188](https://github.com/ConduitIO/conduit-connector-elasticsearch/issues/188). Until it is fixed, make sure every record reaching this destination has a key.
 - `create`, `update` and `snapshot` with a key: stores or updates (upsert) a Document with that ID.
 - `delete` with a key: deletes the Document with that ID.
 - Any other operation: the write fails with an `operation ... not supported` error.
