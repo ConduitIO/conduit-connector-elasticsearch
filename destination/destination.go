@@ -157,7 +157,7 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 	// document is gone from every shard (#169).
 	n, unconfirmed, err := confirmItems(items, len(records), len(response.Items))
 	// guard: delete-404-verified tests=^TestDestination_Write_DeleteRoutingMismatch$|^TestWrite_RoutedDeleteIsNotAcknowledged$
-	if vn, verr := d.verifyDeletes(ctx, items, unconfirmed); verr != nil {
+	if vn, verr := d.verifyDeletes(ctx, records, items, unconfirmed); verr != nil {
 		return vn, verr
 	}
 	return n, err

@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-elasticsearch/internal/elasticsearch/api"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jaswdr/faker"
 	"github.com/stretchr/testify/require"
@@ -324,7 +325,7 @@ func newTestDestination(t *testing.T, items []bulkResponseItems) *Destination {
 		getIndexName: func(opencdc.Record) (string, error) { return indexName, nil },
 		client: &clientMock{
 			// By default no document is left behind a delete.
-			CountIDsFunc: func(context.Context, string, []string) (map[string]int, error) { return map[string]int{}, nil },
+			CountIDsFunc: func(context.Context, string, []string, bool) (map[string]int, error) { return map[string]int{}, nil },
 			WriteUpsertOperationFunc: func(w *bytes.Buffer, key string, _ opencdc.Record, _ string) error {
 				if err := json.NewEncoder(w).Encode(map[string]string{"key": key}); err != nil {
 					return err
@@ -449,8 +450,8 @@ func deleteNotFound(id string) bulkResponseItems {
 	return bulkResponseItems{Delete: &bulkResponseItem{ID: id, IndexName: indexName, Result: "not_found", Status: http.StatusNotFound}}
 }
 
-func bulkWriteOK(id string) bulkResponseItems {
-	return bulkResponseItems{Update: &bulkResponseItem{ID: id, IndexName: indexName, Status: http.StatusOK}}
+func bulkWriteOK() bulkResponseItems {
+	return bulkResponseItems{Update: &bulkResponseItem{ID: "k0", IndexName: indexName, Status: http.StatusOK}}
 }
 
 // TestDestination_Write_DeleteRoutingMismatch is the unit test of #169. A
@@ -493,15 +494,40 @@ func TestDestination_Write_DeleteRoutingMismatch(t *testing.T) {
 		},
 		{
 			name:     "a write of the same id later in the batch is the one document expected",
-			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK("k0")},
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()},
 			counts:   map[string]int{"k0": 1},
 			wantN:    2,
 			searched: true,
 		},
 		{
 			name:     "a second document next to the rewritten one is the routed one",
-			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK("k0")},
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()},
 			counts:   map[string]int{"k0": 2},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+		{
+			name:     "two rewrites of the id are one document (review of #199)",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK(), bulkWriteOK()},
+			counts:   map[string]int{"k0": 2},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+		{
+			name:     "two rewrites of the id and no routed copy",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK(), bulkWriteOK()},
+			counts:   map[string]int{"k0": 1},
+			wantN:    3,
+			searched: true,
+		},
+		{
+			name:     "the id is deleted again after the rewrite: nothing is left, a copy is a routed one",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK(), {Delete: &bulkResponseItem{ID: "k0", IndexName: indexName, Status: http.StatusOK}}},
+			counts:   map[string]int{"k0": 1},
 			wantN:    0,
 			wantCode: ErrorCodeDeleteRoutingMismatch,
 			wantKey:  "k0",
@@ -538,7 +564,7 @@ func TestDestination_Write_DeleteRoutingMismatch(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newTestDestination(t, tc.items)
 			mock := d.client.(*clientMock)
-			mock.CountIDsFunc = func(_ context.Context, index string, _ []string) (map[string]int, error) {
+			mock.CountIDsFunc = func(_ context.Context, index string, _ []string, _ bool) (map[string]int, error) {
 				require.Equal(t, indexName, index)
 				return tc.counts, nil
 			}
@@ -567,7 +593,7 @@ func TestDestination_Write_DeleteRoutingMismatch(t *testing.T) {
 // nor assumed done, and the error has its own code (#169).
 func TestDestination_Write_DeleteVerificationFails(t *testing.T) {
 	d := newTestDestination(t, []bulkResponseItems{bulkItemOK("k0"), deleteNotFound("k1"), deleteNotFound("k2")})
-	d.client.(*clientMock).CountIDsFunc = func(context.Context, string, []string) (map[string]int, error) {
+	d.client.(*clientMock).CountIDsFunc = func(context.Context, string, []string, bool) (map[string]int, error) {
 		return nil, errors.New("search timed out")
 	}
 
@@ -578,4 +604,94 @@ func TestDestination_Write_DeleteVerificationFails(t *testing.T) {
 	require.Contains(t, err.Error(), ErrorCodeDeleteVerificationFailed)
 	require.Contains(t, err.Error(), "search timed out")
 	require.Contains(t, err.Error(), "key=k1 ")
+}
+
+// TestDestination_Write_DeleteVerification covers what the search is asked and
+// how its failures are read (review of #199).
+func TestDestination_Write_DeleteVerification(t *testing.T) {
+	type call struct {
+		index   string
+		ids     []string
+		refresh bool
+	}
+	run := func(t *testing.T, items []bulkResponseItems, written string, count func(call) (map[string]int, error)) (int, []call, error) {
+		t.Helper()
+		d := newTestDestination(t, items)
+		d.getIndexName = func(opencdc.Record) (string, error) { return written, nil }
+		var calls []call
+		d.client.(*clientMock).CountIDsFunc = func(_ context.Context, index string, ids []string, refresh bool) (map[string]int, error) {
+			c := call{index, append([]string(nil), ids...), refresh}
+			calls = append(calls, c)
+			return count(c)
+		}
+		n, err := d.Write(context.Background(), testRecords(len(items)))
+		return n, calls, err
+	}
+	none := func(call) (map[string]int, error) { return map[string]int{}, nil }
+
+	t.Run("a refresh only when the batch itself left the document", func(t *testing.T) {
+		_, calls, err := run(t, []bulkResponseItems{deleteNotFound("k0")}, indexName, none)
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		require.False(t, calls[0].refresh, "no write of k0 in the batch: nothing to refresh for")
+
+		_, calls, err = run(t, []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()}, indexName, none)
+		require.NoError(t, err)
+		require.True(t, calls[0].refresh, "the batch rewrote k0: the search must see it")
+	})
+
+	t.Run("the name written to is searched too: a document in another backing index of an alias", func(t *testing.T) {
+		items := []bulkResponseItems{{Delete: &bulkResponseItem{
+			ID: "k0", IndexName: "backing-2", Result: "not_found", Status: http.StatusNotFound,
+		}}}
+		n, calls, err := run(t, items, "the-alias", func(c call) (map[string]int, error) {
+			if c.index == "the-alias" {
+				return map[string]int{"k0": 1}, nil // in backing-1, which the delete did not reach
+			}
+			return map[string]int{}, nil
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), ErrorCodeDeleteRoutingMismatch)
+		require.Equal(t, 0, n)
+		indexes := make([]string, 0, len(calls))
+		for _, c := range calls {
+			indexes = append(indexes, c.index)
+		}
+		require.ElementsMatch(t, []string{"backing-2", "the-alias"}, indexes)
+	})
+
+	t.Run("a search that did not return everything it matched fails closed", func(t *testing.T) {
+		n, _, err := run(t, []bulkResponseItems{bulkItemOK("k0"), deleteNotFound("k1")}, indexName, func(call) (map[string]int, error) {
+			return nil, errors.New("the search matched 5 documents and returned 4: the answer is incomplete")
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), ErrorCodeDeleteVerificationFailed)
+		require.Contains(t, err.Error(), "incomplete")
+		require.Equal(t, 1, n)
+	})
+
+	t.Run("a refused search names the privileges", func(t *testing.T) {
+		n, _, err := run(t, []bulkResponseItems{deleteNotFound("k0")}, indexName, func(call) (map[string]int, error) {
+			return nil, &api.StatusError{Op: "search", Index: indexName, Status: http.StatusForbidden}
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), ErrorCodeDeleteVerificationFailed)
+		require.Contains(t, err.Error(), "maintenance")
+		require.Contains(t, err.Error(), "read")
+		require.Equal(t, 0, n)
+	})
+
+	t.Run("ids are searched in chunks", func(t *testing.T) {
+		items := make([]bulkResponseItems, 2500)
+		for i := range items {
+			items[i] = deleteNotFound(fmt.Sprintf("k%d", i))
+		}
+		n, calls, err := run(t, items, indexName, none)
+		require.NoError(t, err)
+		require.Equal(t, 2500, n)
+		require.Len(t, calls, 3)
+		for _, c := range calls {
+			require.LessOrEqual(t, len(c.ids), idsPerSearch)
+		}
+	})
 }

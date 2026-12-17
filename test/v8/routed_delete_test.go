@@ -110,8 +110,77 @@ func TestWrite_RoutedDeleteIsNotAcknowledged(t *testing.T) {
 	require.False(t, existsRouted(hit), "the delete that found its document removed it")
 	require.True(t, existsRouted(missed), "the routed document is still there, and its delete is not acknowledged")
 
+	// Rewriting the id twice after the delete leaves one unrouted document, not
+	// two: the routed copy next to it is still found (review of #199).
+	upsert := func(id string) opencdc.Record {
+		return sdk.SourceUtil{}.NewRecordUpdate(opencdc.Position(id), nil, opencdc.RawData(id), nil, opencdc.StructuredData{"v": 2})
+	}
+	n, err = dest.Write(ctx, []opencdc.Record{del(missed), upsert(missed), upsert(missed)})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), destination.ErrorCodeDeleteRoutingMismatch)
+	require.Equal(t, 0, n)
+	require.True(t, existsRouted(missed), "the routed document is still there")
+
 	// Deleting a document that is not there is still a success (#154).
 	n, err = dest.Write(ctx, []opencdc.Record{del("no-such-document"), del("another-missing-one")})
 	require.NoError(t, err)
 	require.Equal(t, 2, n)
+}
+
+// TestWrite_DeleteThroughAliasFindsOtherBackingIndex: a delete sent to an alias
+// goes to its write index only. A document with that id in another backing
+// index answers 404 there, and the search of the alias finds it, so the delete
+// is not acknowledged (review of #199).
+func TestWrite_DeleteThroughAliasFindsOtherBackingIndex(t *testing.T) {
+	ctx := context.Background()
+	const (
+		alias = "routed_delete_alias"
+		old   = "routed_delete_old"
+		now   = "routed_delete_new"
+	)
+
+	cfgRaw := map[string]string{
+		test.ParamVersion: elasticsearch.Version8,
+		test.ParamHost:    test.Host(),
+		test.ParamIndex:   alias,
+		test.ParamType:    "doc",
+	}
+	dest := destination.NewDestination()
+	require.NoError(t, test.ConfigureDestination(ctx, dest, cfgRaw))
+	require.NoError(t, dest.Open(ctx))
+	t.Cleanup(func() { require.NoError(t, dest.Teardown(ctx)) })
+
+	client, err := test.GetClient(cfgRaw)
+	require.NoError(t, err)
+	esClient := client.(*v8.Client).GetClient()
+
+	for _, index := range []string{old, now} {
+		assertIndexIsDeleted(esClient, index)
+		t.Cleanup(func() { assertIndexIsDeleted(esClient, index) })
+		res, err := esClient.Indices.Create(index)
+		require.NoError(t, err)
+		require.False(t, res.IsError(), res.String())
+	}
+	res, err := esClient.Indices.UpdateAliases(strings.NewReader(`{"actions":[
+		{"add":{"index":"` + old + `","alias":"` + alias + `"}},
+		{"add":{"index":"` + now + `","alias":"` + alias + `","is_write_index":true}}]}`))
+	require.NoError(t, err)
+	require.False(t, res.IsError(), res.String())
+
+	// A document that was written before the rollover.
+	r, err := esClient.Index(old, strings.NewReader(`{"v":1}`), esClient.Index.WithDocumentID("left-behind"), esClient.Index.WithRefresh("true"))
+	require.NoError(t, err)
+	require.False(t, r.IsError(), r.String())
+
+	del := sdk.SourceUtil{}.NewRecordDelete(opencdc.Position("p"), nil, opencdc.RawData("left-behind"), nil)
+	n, err := dest.Write(ctx, []opencdc.Record{del})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), destination.ErrorCodeDeleteRoutingMismatch)
+	require.Equal(t, 0, n)
+
+	// A document that is in no backing index is still a success.
+	gone := sdk.SourceUtil{}.NewRecordDelete(opencdc.Position("p2"), nil, opencdc.RawData("never-existed"), nil)
+	n, err = dest.Write(ctx, []opencdc.Record{gone})
+	require.NoError(t, err)
+	require.Equal(t, 1, n)
 }

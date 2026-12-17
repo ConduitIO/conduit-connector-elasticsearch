@@ -47,10 +47,10 @@ func TestClient_CountIDs(t *testing.T) {
 	for _, id := range []string{"a", "b", "c", "d"} {
 		do("PUT", "/zzc/doc/"+id+"?routing=tenantX", `{"v":1}`)
 	}
-	got, err := c.CountIDs(context.Background(), "zzc", []string{"a", "b", "zzz"})
+	got, err := c.CountIDs(context.Background(), "zzc", []string{"a", "b", "zzz"}, true)
 	require.NoError(t, err)
 	require.Equal(t, map[string]int{"a": 1, "b": 1}, got)
-	got, err = c.CountIDs(context.Background(), "no-such-index", []string{"a"})
+	got, err = c.CountIDs(context.Background(), "no-such-index", []string{"a"}, true)
 	require.NoError(t, err)
 	require.Empty(t, got)
 }

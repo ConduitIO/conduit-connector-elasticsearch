@@ -26,28 +26,33 @@ import (
 	"github.com/elastic/go-elasticsearch/v8/esapi"
 )
 
-// CountIDs refreshes the index and searches every shard of it for the
-// documents with the given ids, and returns how many documents carry each. A
-// missing index holds none.
-func (c *Client) CountIDs(ctx context.Context, index string, ids []string) (map[string]int, error) {
+// CountIDs searches every shard of the index (or alias) for the documents with
+// the given ids, and returns how many documents carry each, after refreshing it
+// if refresh is set. A missing index holds none. It fails if the search did
+// not return everything it matched.
+func (c *Client) CountIDs(ctx context.Context, index string, ids []string, refresh bool) (map[string]int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	refresh, err := esapi.IndicesRefreshRequest{Index: []string{index}}.Do(ctx, c.es)
-	if err != nil {
-		return nil, fmt.Errorf("refreshing index %q: %w", index, err)
-	}
-	refresh.Body.Close()
-	if refresh.StatusCode == http.StatusNotFound {
-		return map[string]int{}, nil
-	}
-	if refresh.IsError() {
-		return nil, fmt.Errorf("refreshing index %q: %s", index, refresh.Status())
+	if refresh {
+		res, err := esapi.IndicesRefreshRequest{Index: []string{index}}.Do(ctx, c.es)
+		if err != nil {
+			return nil, fmt.Errorf("refreshing index %q: %w", index, err)
+		}
+		res.Body.Close()
+		switch {
+		case res.StatusCode == http.StatusNotFound:
+			return map[string]int{}, nil
+		case res.StatusCode == http.StatusForbidden:
+			return nil, &api.StatusError{Op: "refresh", Index: index, Status: res.StatusCode}
+		case res.IsError():
+			return nil, fmt.Errorf("refreshing index %q: %s", index, res.Status())
+		}
 	}
 
 	res, err := esapi.SearchRequest{
 		Index: []string{index},
-		Body:  strings.NewReader(api.CreateIDsBody(ids)),
+		Body:  strings.NewReader(api.CreateIDsBody(ids, true)),
 	}.Do(ctx, c.es)
 	if err != nil {
 		return nil, fmt.Errorf("searching index %q: %w", index, err)
@@ -55,6 +60,9 @@ func (c *Client) CountIDs(ctx context.Context, index string, ids []string) (map[
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotFound {
 		return map[string]int{}, nil
+	}
+	if res.StatusCode == http.StatusForbidden {
+		return nil, &api.StatusError{Op: "search", Index: index, Status: res.StatusCode}
 	}
 	if res.IsError() {
 		return nil, fmt.Errorf("searching index %q: %s", index, res.Status())
@@ -64,5 +72,9 @@ func (c *Client) CountIDs(ctx context.Context, index string, ids []string) (map[
 	if err := json.NewDecoder(res.Body).Decode(&response); err != nil {
 		return nil, fmt.Errorf("parsing the search response for index %q: %w", index, err)
 	}
-	return response.CountHits(), nil
+	counts, err := response.CountHits()
+	if err != nil {
+		return nil, fmt.Errorf("searching index %q: %w", index, err)
+	}
+	return counts, nil
 }
