@@ -91,7 +91,9 @@ func TestWorker_PositionNotPublishedBeforeSend(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		w.handleResponse(ctx, resp)
+		if err := w.handleResponse(ctx, resp); err != nil {
+			t.Errorf("handleResponse: %v", err)
+		}
 	}()
 
 	read := func() int64 {
@@ -154,7 +156,9 @@ func TestWorker_PositionNeverClaimsUnsentRecord(t *testing.T) {
 		resp := response(t, index, ids...) // on the test goroutine, see above
 		go func() {
 			defer func() { done <- struct{}{} }()
-			w.handleResponse(ctx, resp)
+			if err := w.handleResponse(ctx, resp); err != nil {
+				t.Errorf("handleResponse: %v", err)
+			}
 		}()
 	}
 

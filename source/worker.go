@@ -17,6 +17,7 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
@@ -38,6 +39,31 @@ type Worker struct {
 	position         *Position
 	sort             Sort
 	retries          int
+	// fail stops the source with err: the worker calls it instead of skipping
+	// a hit it cannot turn into a record, and returns. Source.Read returns err.
+	fail func(err error)
+}
+
+// Error codes of a hit the source cannot turn into a record. Each one stops
+// the source instead of skipping the hit: the worker sends the next hit's
+// position and the search resumes after it, so a skipped hit would never be
+// read again (invariant 3).
+const (
+	// CodePayloadUnencodable: the hit's _source could not be encoded as JSON.
+	CodePayloadUnencodable = "elasticsearch.source.payload_unencodable"
+	// CodeHitUnsorted: the hit has no sort value, so it has no position.
+	CodeHitUnsorted = "elasticsearch.source.hit_unsorted"
+	// CodePositionUnencodable: the record's position could not be encoded.
+	CodePositionUnencodable = "elasticsearch.source.position_unencodable"
+)
+
+// hitError is the error a worker stops the source with. Its text starts with
+// the code, which is how Conduit carries a connector's error code.
+func hitError(code, index, id, fix string, err error) error {
+	if err != nil {
+		return fmt.Errorf("%s: index %q, document %q: %w. Fix: %s", code, index, id, err, fix)
+	}
+	return fmt.Errorf("%s: index %q, document %q. Fix: %s", code, index, id, fix)
 }
 
 // NewWorker create a new worker goroutine and starts polling elasticsearch for new records.
@@ -54,6 +80,7 @@ func NewWorker(
 	position *Position,
 	sort Sort,
 	retries int,
+	fail func(err error),
 ) {
 	worker := &Worker{
 		client:           client,
@@ -67,6 +94,7 @@ func NewWorker(
 		position:         position,
 		sort:             sort,
 		retries:          retries,
+		fail:             fail,
 	}
 
 	go worker.start(ctx)
@@ -121,28 +149,37 @@ func (w *Worker) start(ctx context.Context) {
 
 		w.init = false
 
-		w.handleResponse(ctx, response)
+		if err := w.handleResponse(ctx, response); err != nil {
+			w.fail(err)
+			return
+		}
 	}
 }
 
-// handleResponse handles the search response and writes data to channel.
-func (w *Worker) handleResponse(ctx context.Context, response *api.SearchResponse) {
+// handleResponse turns each hit into a record and sends it to the channel. It
+// returns an error, and sends nothing more, at a hit it cannot turn into a
+// record; the records before it were sent and keep their positions.
+func (w *Worker) handleResponse(ctx context.Context, response *api.SearchResponse) error {
 	for _, hit := range response.Hits.Hits {
 		metadata := opencdc.Metadata{
 			opencdc.MetadataCollection: hit.Index,
 		}
 		metadata.SetCreatedAt(time.Now().UTC())
 
+		// Invariant 3: a hit that cannot become a record stops the source. It
+		// used to be skipped with a log line; the next hit's position then
+		// moved this index past it, and the search never returned it again.
 		payload, err := json.Marshal(hit.Source)
 		if err != nil {
-			sdk.Logger(ctx).Err(err).Msg("error marshal payload")
-			continue
+			// guard: payload-unencodable-fails-closed tests=^TestWorker_UnusableHitFailsClosed$
+			return hitError(CodePayloadUnencodable, hit.Index, hit.ID,
+				"the document cannot be encoded as JSON; report it with the document's _source", err)
 		}
 
 		if len(hit.Sort) == 0 {
-			// this should never happen
-			sdk.Logger(ctx).Err(err).Msg("error hit.Sort is empty")
-			continue
+			// guard: hit-unsorted-fails-closed tests=^TestWorker_UnusableHitFailsClosed$
+			return hitError(CodeHitUnsorted, hit.Index, hit.ID,
+				"the search returned the hit without a sort value; check that the index's sort field holds a number on every document", nil)
 		}
 
 		// Invariant 3: the position this record carries accounts for the
@@ -156,8 +193,9 @@ func (w *Worker) handleResponse(ctx context.Context, response *api.SearchRespons
 		// window wider, but the skip was there at one record per read too.
 		sdkPosition, err := w.position.snapshotWith(hit.Index, hit.Sort[0])
 		if err != nil {
-			sdk.Logger(ctx).Err(err).Msg("error marshal position")
-			continue
+			// guard: position-unencodable-fails-closed tests=^TestWorker_UnusableHitFailsClosed$
+			return hitError(CodePositionUnencodable, hit.Index, hit.ID,
+				"the source position could not be encoded; report it", err)
 		}
 
 		key := make(opencdc.StructuredData)
@@ -176,7 +214,8 @@ func (w *Worker) handleResponse(ctx context.Context, response *api.SearchRespons
 
 		case <-ctx.Done():
 			sdk.Logger(ctx).Debug().Msg("worker shutting down...")
-			return
+			return nil
 		}
 	}
+	return nil
 }

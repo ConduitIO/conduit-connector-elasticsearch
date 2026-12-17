@@ -99,9 +99,14 @@ func (p *Position) snapshotWith(index string, lastRecordSortID int64) (opencdc.P
 	snapshot.IndexPositions[index] = lastRecordSortID
 	p.mu.Unlock()
 
-	positionBytes, err := json.Marshal(snapshot)
+	positionBytes, err := marshalPosition(snapshot)
 	if err != nil {
 		return nil, fmt.Errorf("marshal position: %w", err)
 	}
 	return positionBytes, nil
 }
+
+// marshalPosition encodes a record's position. A map[string]int64 always
+// encodes, so the error is not expected; it is a variable so a test can make
+// it fail and check that the worker stops instead of skipping the hit.
+var marshalPosition = func(p *Position) ([]byte, error) { return json.Marshal(p) }

@@ -56,6 +56,12 @@ type Source struct {
 	// second channel on an Open, Teardown, Open, Teardown sequence and leave a
 	// Read blocked on it forever — a pipeline that neither delivers nor fails.
 	closeCh *sync.Once
+	// failed is closed, with failErr set, when an index worker stops the
+	// source at a hit it cannot turn into a record. Read returns failErr from
+	// then on. Like ch, both are made per Open by prepareRead.
+	failed   chan struct{}
+	failErr  error
+	failOnce *sync.Once
 }
 
 // NewSource initialises a new source.
@@ -122,7 +128,7 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		}
 
 		// a new worker for a new index
-		NewWorker(ctx, s.client, index, lastRecordSortID, init, s.config.PollingPeriod, s.config.BatchSize, s.wg, s.ch, s.position, sort, s.config.Retries)
+		NewWorker(ctx, s.client, index, lastRecordSortID, init, s.config.PollingPeriod, s.config.BatchSize, s.wg, s.ch, s.position, sort, s.config.Retries, s.fail)
 	}
 
 	return nil
@@ -136,9 +142,22 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 // time. A guard or a wait group that outlived the cycle would make the second
 // Teardown of an Open, Teardown, Open, Teardown sequence a no-op against the
 // second channel.
+// fail records the first error a worker stops the source with and wakes Read.
+// Later errors are dropped: the source is already stopping.
+func (s *Source) fail(err error) {
+	failed, once := s.failed, s.failOnce
+	once.Do(func() {
+		s.failErr = err
+		close(failed)
+	})
+}
+
 func (s *Source) prepareRead(ctx context.Context) context.Context {
 	s.ch = make(chan opencdc.Record, s.config.BatchSize)
 	s.closeCh = &sync.Once{}
+	s.failed = make(chan struct{})
+	s.failErr = nil
+	s.failOnce = &sync.Once{}
 	s.wg = &sync.WaitGroup{}
 	ctx, s.stop = context.WithCancel(ctx)
 	return ctx
@@ -155,6 +174,12 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	select {
 	case <-ctx.Done():
 		return opencdc.Record{}, ctx.Err()
+	case <-s.failed:
+		// Invariant 3: a worker stopped at a hit it could not turn into a
+		// record. Fail the read rather than deliver what comes after it.
+		// Records still in the channel are not acked and are read again after
+		// a restart.
+		return opencdc.Record{}, s.failErr
 	case record, ok := <-s.ch:
 		if !ok {
 			// Only Teardown closes the channel, and only after the workers
