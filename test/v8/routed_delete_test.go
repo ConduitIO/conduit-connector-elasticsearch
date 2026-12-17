@@ -16,6 +16,7 @@ package v8
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -183,4 +184,69 @@ func TestWrite_DeleteThroughAliasFindsOtherBackingIndex(t *testing.T) {
 	n, err = dest.Write(ctx, []opencdc.Record{gone})
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+}
+
+// TestWrite_RoutedDeleteInIndexThatNeverRefreshes: a routed document another
+// client wrote to an index with refresh_interval -1 is not visible to a search
+// until someone refreshes. The delete's 404 must still be refused, because the
+// destination refreshes before it searches (security review of #199).
+func TestWrite_RoutedDeleteInIndexThatNeverRefreshes(t *testing.T) {
+	ctx := context.Background()
+	const index = "routed_delete_no_refresh"
+
+	cfgRaw := map[string]string{
+		test.ParamVersion: elasticsearch.Version8,
+		test.ParamHost:    test.Host(),
+		test.ParamIndex:   index,
+		test.ParamType:    "doc",
+	}
+	dest := destination.NewDestination()
+	require.NoError(t, test.ConfigureDestination(ctx, dest, cfgRaw))
+	require.NoError(t, dest.Open(ctx))
+	t.Cleanup(func() { require.NoError(t, dest.Teardown(ctx)) })
+
+	client, err := test.GetClient(cfgRaw)
+	require.NoError(t, err)
+	esClient := client.(*v8.Client).GetClient()
+
+	assertIndexIsDeleted(esClient, index)
+	t.Cleanup(func() { assertIndexIsDeleted(esClient, index) })
+	res, err := esClient.Indices.Create(index, esClient.Indices.Create.WithBody(strings.NewReader(
+		`{"settings":{"number_of_shards":5,"number_of_replicas":0,"refresh_interval":"-1"}}`)))
+	require.NoError(t, err)
+	require.False(t, res.IsError(), res.String())
+
+	// Written by another client, with routing, and not refreshed. Pick an id the
+	// delete will miss: a lookup without routing is realtime and asks the same
+	// shard the delete asks.
+	var missed string
+	for i := 0; i < 20 && missed == ""; i++ {
+		id := "late" + string(rune('a'+i))
+		r, err := esClient.Index(index, strings.NewReader(`{"v":1}`),
+			esClient.Index.WithDocumentID(id), esClient.Index.WithRouting("tenantX"))
+		require.NoError(t, err)
+		require.False(t, r.IsError(), r.String())
+		g, err := esClient.Exists(index, id)
+		require.NoError(t, err)
+		if g.StatusCode == http.StatusNotFound {
+			missed = id
+		}
+	}
+	require.NotEmpty(t, missed)
+
+	// Without the refresh the search finds nothing: this is what a check that did not
+	// refresh would have read as "gone".
+	c, err := esClient.Count(esClient.Count.WithIndex(index))
+	require.NoError(t, err)
+	var counted struct {
+		Count int `json:"count"`
+	}
+	require.NoError(t, json.NewDecoder(c.Body).Decode(&counted))
+	require.Equal(t, 0, counted.Count, "the index has not refreshed: its documents are not searchable yet")
+
+	del := sdk.SourceUtil{}.NewRecordDelete(opencdc.Position("p"), nil, opencdc.RawData(missed), nil)
+	n, err := dest.Write(ctx, []opencdc.Record{del})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), destination.ErrorCodeDeleteRoutingMismatch)
+	require.Equal(t, 0, n)
 }

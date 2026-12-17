@@ -629,15 +629,15 @@ func TestDestination_Write_DeleteVerification(t *testing.T) {
 	}
 	none := func(call) (map[string]int, error) { return map[string]int{}, nil }
 
-	t.Run("a refresh only when the batch itself left the document", func(t *testing.T) {
+	t.Run("every search is preceded by a refresh, whether or not the batch rewrote the id", func(t *testing.T) {
 		_, calls, err := run(t, []bulkResponseItems{deleteNotFound("k0")}, indexName, none)
 		require.NoError(t, err)
 		require.Len(t, calls, 1)
-		require.False(t, calls[0].refresh, "no write of k0 in the batch: nothing to refresh for")
+		require.True(t, calls[0].refresh, "a document another writer indexed a moment ago is not searchable until the refresh")
 
 		_, calls, err = run(t, []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()}, indexName, none)
 		require.NoError(t, err)
-		require.True(t, calls[0].refresh, "the batch rewrote k0: the search must see it")
+		require.True(t, calls[0].refresh)
 	})
 
 	t.Run("the name written to is searched too: a document in another backing index of an alias", func(t *testing.T) {

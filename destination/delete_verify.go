@@ -148,9 +148,7 @@ func resultOrNotFound(r string) string {
 }
 
 // searchPlan is what verifyDeletes asks Elasticsearch: the names to search, and
-// for each the ids and whether a refresh is needed. It is only needed when the
-// batch itself left a document for the id, which the search must see to tell
-// it from a routed one.
+// for each the ids. Every name is refreshed first.
 type searchPlan struct {
 	targets map[string]*searchTarget
 	keys    []docKey   // per unconfirmed delete
@@ -188,13 +186,14 @@ func (d *Destination) searchPlanFor(records []opencdc.Record, items []bulkRespon
 		for _, name := range names {
 			t := plan.targets[name]
 			if t == nil {
-				t = &searchTarget{ids: map[string]bool{}}
+				// Invariant 1: always refresh before the search. A routed document
+				// another writer indexed less than a refresh interval ago (never,
+				// with refresh_interval -1) is not visible to a search, and would
+				// be read as gone. The refresh needs the maintenance privilege.
+				t = &searchTarget{ids: map[string]bool{}, refresh: true}
 				plan.targets[name] = t
 			}
 			t.ids[it.ID] = true
-			if finalDocuments(items, plan.keys[i]) > 0 {
-				t.refresh = true
-			}
 		}
 	}
 	return plan, nil
