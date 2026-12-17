@@ -25,6 +25,9 @@ var _ client = &clientMock{}
 //			BulkFunc: func(ctx context.Context, reader io.Reader) (io.ReadCloser, error) {
 //				panic("mock out the Bulk method")
 //			},
+//			CountIDsFunc: func(ctx context.Context, index string, ids []string) (map[string]int, error) {
+//				panic("mock out the CountIDs method")
+//			},
 //			PingFunc: func(ctx context.Context) error {
 //				panic("mock out the Ping method")
 //			},
@@ -50,6 +53,9 @@ type clientMock struct {
 	// BulkFunc mocks the Bulk method.
 	BulkFunc func(ctx context.Context, reader io.Reader) (io.ReadCloser, error)
 
+	// CountIDsFunc mocks the CountIDs method.
+	CountIDsFunc func(ctx context.Context, index string, ids []string) (map[string]int, error)
+
 	// PingFunc mocks the Ping method.
 	PingFunc func(ctx context.Context) error
 
@@ -73,6 +79,15 @@ type clientMock struct {
 			Ctx context.Context
 			// Reader is the reader argument value.
 			Reader io.Reader
+		}
+		// CountIDs holds details about calls to the CountIDs method.
+		CountIDs []struct {
+			// Ctx is the ctx argument value.
+			Ctx context.Context
+			// Index is the index argument value.
+			Index string
+			// Ids is the ids argument value.
+			Ids []string
 		}
 		// Ping holds details about calls to the Ping method.
 		Ping []struct {
@@ -117,6 +132,7 @@ type clientMock struct {
 		}
 	}
 	lockBulk                 sync.RWMutex
+	lockCountIDs             sync.RWMutex
 	lockPing                 sync.RWMutex
 	lockSearch               sync.RWMutex
 	lockWriteCreateOperation sync.RWMutex
@@ -157,6 +173,46 @@ func (mock *clientMock) BulkCalls() []struct {
 	mock.lockBulk.RLock()
 	calls = mock.calls.Bulk
 	mock.lockBulk.RUnlock()
+	return calls
+}
+
+// CountIDs calls CountIDsFunc.
+func (mock *clientMock) CountIDs(ctx context.Context, index string, ids []string) (map[string]int, error) {
+	if mock.CountIDsFunc == nil {
+		panic("clientMock.CountIDsFunc: method is nil but client.CountIDs was just called")
+	}
+	callInfo := struct {
+		Ctx   context.Context
+		Index string
+		Ids   []string
+	}{
+		Ctx:   ctx,
+		Index: index,
+		Ids:   ids,
+	}
+	mock.lockCountIDs.Lock()
+	mock.calls.CountIDs = append(mock.calls.CountIDs, callInfo)
+	mock.lockCountIDs.Unlock()
+	return mock.CountIDsFunc(ctx, index, ids)
+}
+
+// CountIDsCalls gets all the calls that were made to CountIDs.
+// Check the length with:
+//
+//	len(mockedclient.CountIDsCalls())
+func (mock *clientMock) CountIDsCalls() []struct {
+	Ctx   context.Context
+	Index string
+	Ids   []string
+} {
+	var calls []struct {
+		Ctx   context.Context
+		Index string
+		Ids   []string
+	}
+	mock.lockCountIDs.RLock()
+	calls = mock.calls.CountIDs
+	mock.lockCountIDs.RUnlock()
 	return calls
 }
 

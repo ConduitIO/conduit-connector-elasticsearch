@@ -46,6 +46,13 @@ type Client interface {
 	// to w as one newline-delimited JSON line.
 	WriteDeleteOperation(w *bytes.Buffer, key string, index string) error
 
+	// CountIDs refreshes the index, then searches every shard of it for the
+	// documents with the given ids and returns how many documents carry each id
+	// (more than one if they were written with different routing). A missing
+	// index holds none. It routes nothing, so it finds a document that a delete
+	// without its routing value cannot.
+	CountIDs(ctx context.Context, index string, ids []string) (map[string]int, error)
+
 	// Search calls the elasticsearch search api and retuns SearchResponse read from an index.
 	Search(ctx context.Context, request *api.SearchRequest) (*api.SearchResponse, error)
 }

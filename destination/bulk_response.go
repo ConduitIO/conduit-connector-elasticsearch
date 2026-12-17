@@ -30,7 +30,11 @@ type bulkResponseItems struct {
 }
 
 type bulkResponseItem struct {
-	ID     string                 `json:"_id"`
+	ID string `json:"_id"`
+	// IndexName is the concrete index the item was applied to.
+	IndexName string `json:"_index"`
+	// Result is "not_found" for a delete that found no document.
+	Result string                 `json:"result"`
 	Status int                    `json:"status"`
 	Error  *bulkResponseItemError `json:"error,omitempty"`
 }
