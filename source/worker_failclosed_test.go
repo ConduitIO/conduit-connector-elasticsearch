@@ -18,10 +18,12 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-elasticsearch/internal/elasticsearch"
 	"github.com/conduitio/conduit-connector-elasticsearch/internal/elasticsearch/api"
 )
 
@@ -128,4 +130,57 @@ func TestSource_ReadReturnsWorkerFailure(t *testing.T) {
 			t.Fatalf("Read %d returned %v, want %v", i, err, want)
 		}
 	}
+}
+
+// failingSearch is an Elasticsearch client whose every search fails.
+type failingSearch struct {
+	elasticsearch.Client
+	err error
+}
+
+func (c failingSearch) Search(context.Context, *api.SearchRequest) (*api.SearchResponse, error) {
+	return nil, c.err
+}
+
+// TestWorker_SearchRetriesExhaustedFailsClosed: a worker whose search failed
+// on every retry used to log and exit. Its index was then never read again
+// while the source kept running, with no error. It must stop the source with
+// a coded error naming the index and the last search error.
+func TestWorker_SearchRetriesExhaustedFailsClosed(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	searchErr := errors.New("index_not_found_exception")
+	failed := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	w := &Worker{
+		client:        failingSearch{err: searchErr},
+		index:         "idx",
+		init:          true,
+		pollingPeriod: time.Millisecond,
+		batchSize:     1,
+		wg:            &wg,
+		ch:            make(chan opencdc.Record, 1),
+		position:      NewPosition(),
+		retries:       2,
+		fail:          func(err error) { failed <- err },
+	}
+	go w.start(ctx)
+
+	select {
+	case err := <-failed:
+		if !strings.HasPrefix(err.Error(), CodeSearchFailed+": ") {
+			t.Fatalf("error %q does not start with %q", err, CodeSearchFailed)
+		}
+		if !strings.Contains(err.Error(), `index "idx"`) {
+			t.Errorf("error %q does not name the index", err)
+		}
+		if !errors.Is(err, searchErr) {
+			t.Errorf("error %q does not wrap the search error", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the worker stopped retrying without failing the source")
+	}
+	wg.Wait()
 }

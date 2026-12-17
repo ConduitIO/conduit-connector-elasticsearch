@@ -154,7 +154,8 @@ The record key is `{"id": "<document id>"}` as structured data. `sdk.schema.extr
 
 ## Errors
 
-The source stops, with an error whose text starts with the code, at a hit it cannot turn into a record. It never
+The source stops with an error whose text starts with the code. It does so at a hit it cannot turn into a record, and
+when an index's search keeps failing. It never
 skips the hit: the next hit's position would move the index past it, and the search would not return it again.
 The records before it are delivered; nothing after it is.
 
@@ -163,6 +164,7 @@ The records before it are delivered; nothing after it is.
 | `elasticsearch.source.payload_unencodable` | The hit's `_source` could not be encoded as JSON. Report it with the document's `_source`. |
 | `elasticsearch.source.hit_unsorted` | The search returned the hit without a sort value, so it has no position. Check that the index's sort field holds a number on every document. |
 | `elasticsearch.source.position_unencodable` | The record's position could not be encoded. Report it. |
+| `elasticsearch.source.search_failed` | An index's search failed, and kept failing through `retries` more attempts (`pollingPeriod` apart). The message names the index and the last error. Check that the index exists and the cluster is reachable, or raise `retries`. With the default `retries: 0` the first failed search stops the source; Conduit's pipeline recovery then restarts it. Earlier versions stopped reading that index with no error. |
 
 # Testing
 

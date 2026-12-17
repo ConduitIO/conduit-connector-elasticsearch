@@ -55,6 +55,9 @@ const (
 	CodeHitUnsorted = "elasticsearch.source.hit_unsorted"
 	// CodePositionUnencodable: the record's position could not be encoded.
 	CodePositionUnencodable = "elasticsearch.source.position_unencodable"
+	// CodeSearchFailed: every retry of an index's search failed. The worker
+	// used to log and exit, and the index was never read again with no error.
+	CodeSearchFailed = "elasticsearch.source.search_failed"
 )
 
 // hitError is the error a worker stops the source with. Its text starts with
@@ -124,7 +127,11 @@ func (w *Worker) start(ctx context.Context) {
 			if err != nil && retries > 0 {
 				retries--
 			} else if err != nil && retries == 0 {
-				sdk.Logger(ctx).Err(err).Msg("retries exhausted, worker shutting down...")
+				// Invariant 3: an index whose search keeps failing is not
+				// read again, so stop the source instead of exiting quietly
+				// and leaving the other indexes to run on without it.
+				// guard: search-failed-fails-closed tests=^TestWorker_SearchRetriesExhaustedFailsClosed$
+				w.fail(fmt.Errorf("%s: index %q: search failed after %d retries: %w. Fix: check that the index exists and the cluster is reachable, or raise retries", CodeSearchFailed, w.index, w.retries, err))
 				return
 			}
 
