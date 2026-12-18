@@ -49,7 +49,9 @@ The destination is at-least-once. The SDK buffers records into batches of `sdk.b
 - Records without a key use `create` with a generated ID, so a replay stores them twice.
 - With a dead-letter queue configured, one rejected item sends the whole tail of the batch (`batch[n:]`) to the DLQ, each record carrying the error of record `n`, including records Elasticsearch did store.
 - Each of those tail records counts against `dlq.window-nack-threshold`.
-- Routing is not supported. If documents were written with routing that the connector's delete does not send (by another writer, through a routed alias, or when deleting through the base index), Elasticsearch answers the delete with 404 `not_found` from the wrong shard. A 404 on a delete is treated as success, so the stale document stays.
+- A delete that Elasticsearch answers with 404 is acknowledged only if the document is gone. A document written with a routing value (by another writer, or through a routed alias) is not found by a delete that sends none, because the delete goes to one shard and answers 404 `not_found` while the document stays on another. After the bulk request the destination searches all shards for the ids of those deletes, in the concrete index of the response and in the name the record was written to (an alias may cover several indices, and a delete through it reaches only its write index). A document still there stops the write at its record with `elasticsearch.destination.delete_routing_mismatch`; a search that fails, is refused, or does not return everything it matched stops it with `elasticsearch.destination.delete_verification_failed`. Deleting a document that does not exist, or in an index that does not exist, is still a success. The connector sends no routing value of its own; configurable routing is not supported yet.
+- The check needs the `read` and `maintenance` (or `manage`) index privileges on the index and on the alias the record is written to: it refreshes the index before it searches, because a document another writer indexed less than one refresh interval ago (or ever, with `refresh_interval: -1`) is not visible to a search, and would be read as gone. The refresh runs only when a delete answered 404, not for every batch. A connection without `maintenance` fails closed with `delete_verification_failed`, naming the privilege.
+- One verification search carries at most 1000 ids and reads at most 10000 hits (the default `index.max_result_window`). A search that matches more fails closed instead of being read as empty, so a batch whose ids have thousands of copies stalls with `delete_verification_failed` until the copies are cleaned up or the setting is raised.
 
 ## Avro-encoded records
 
@@ -165,6 +167,13 @@ The records before it are delivered; nothing after it is.
 | `elasticsearch.source.hit_unsorted` | The search returned the hit without a sort value, so it has no position. Check that the index's sort field holds a number on every document. |
 | `elasticsearch.source.position_unencodable` | The record's position could not be encoded. Report it. |
 | `elasticsearch.source.search_failed` | An index's search failed, and kept failing through `retries` more attempts (`pollingPeriod` apart). The message names the index and the last error. Check that the index exists and the cluster is reachable, or raise `retries`. With the default `retries: 0` the first failed search stops the source; Conduit's pipeline recovery then restarts it. Earlier versions stopped reading that index with no error. |
+
+The destination stops a write with an error whose text starts with the code. The records before the failing one are acknowledged; it and the rest of the batch are not, and are sent again.
+
+| Code | Meaning and fix |
+| --- | --- |
+| `elasticsearch.destination.delete_routing_mismatch` | A delete answered 404 `not_found`, but a document with that id is still in the index: it was written with a routing value the delete did not send. The message names the index and the id. Delete the document with its routing (`DELETE /<index>/_doc/<id>?routing=<value>`), or reindex without custom routing, then restart the pipeline. The pipeline stays stopped at that record until then. |
+| `elasticsearch.destination.delete_verification_failed` | A delete answered 404 and the refresh and search that check whether the document is gone failed. The message carries the cause (a timeout, a cluster error, a refused request, a search that did not return everything it matched). The delete is neither acknowledged nor assumed done, and is retried. Check that the cluster is reachable and that the connection has the `read` privilege on the index and the alias, and `maintenance`. |
 
 # Testing
 

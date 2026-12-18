@@ -18,12 +18,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"testing"
 
 	"github.com/conduitio/conduit-commons/opencdc"
+	"github.com/conduitio/conduit-connector-elasticsearch/internal/elasticsearch/api"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/jaswdr/faker"
 	"github.com/stretchr/testify/require"
@@ -322,6 +324,8 @@ func newTestDestination(t *testing.T, items []bulkResponseItems) *Destination {
 	return &Destination{
 		getIndexName: func(opencdc.Record) (string, error) { return indexName, nil },
 		client: &clientMock{
+			// By default no document is left behind a delete.
+			CountIDsFunc: func(context.Context, string, []string, bool) (map[string]int, error) { return map[string]int{}, nil },
 			WriteUpsertOperationFunc: func(w *bytes.Buffer, key string, _ opencdc.Record, _ string) error {
 				if err := json.NewEncoder(w).Encode(map[string]string{"key": key}); err != nil {
 					return err
@@ -438,4 +442,256 @@ func TestDestination_Write_404(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deleteNotFound is a delete item the way Elasticsearch answers one that found
+// no document on the shard it asked: 404 with result not_found.
+func deleteNotFound(id string) bulkResponseItems {
+	return bulkResponseItems{Delete: &bulkResponseItem{ID: id, IndexName: indexName, Result: "not_found", Status: http.StatusNotFound}}
+}
+
+func bulkWriteOK() bulkResponseItems {
+	return bulkResponseItems{Update: &bulkResponseItem{ID: "k0", IndexName: indexName, Status: http.StatusOK}}
+}
+
+// TestDestination_Write_DeleteRoutingMismatch is the unit test of #169. A
+// delete that answered 404 is acknowledged only if a search of every shard
+// finds no document with that id.
+func TestDestination_Write_DeleteRoutingMismatch(t *testing.T) {
+	tests := []struct {
+		name     string
+		items    []bulkResponseItems
+		counts   map[string]int // what the search of all shards finds
+		wantN    int
+		wantCode string
+		wantKey  string
+		searched bool // whether the search must have run
+	}{
+		{
+			name:     "the document is gone: the 404 is confirmed (#154)",
+			items:    []bulkResponseItems{bulkItemOK("k0"), deleteNotFound("k1"), bulkItemOK("k2")},
+			counts:   map[string]int{},
+			wantN:    3,
+			searched: true,
+		},
+		{
+			name:     "a routed document is still there: stop at its delete",
+			items:    []bulkResponseItems{bulkItemOK("k0"), deleteNotFound("k1"), bulkItemOK("k2")},
+			counts:   map[string]int{"k1": 1},
+			wantN:    1,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k1",
+			searched: true,
+		},
+		{
+			name:     "stops at the first of two",
+			items:    []bulkResponseItems{deleteNotFound("k0"), deleteNotFound("k1"), bulkItemOK("k2")},
+			counts:   map[string]int{"k0": 1, "k1": 1},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+		{
+			name:     "a write of the same id later in the batch is the one document expected",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()},
+			counts:   map[string]int{"k0": 1},
+			wantN:    2,
+			searched: true,
+		},
+		{
+			name:     "a second document next to the rewritten one is the routed one",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()},
+			counts:   map[string]int{"k0": 2},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+		{
+			name:     "two rewrites of the id are one document (review of #199)",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK(), bulkWriteOK()},
+			counts:   map[string]int{"k0": 2},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+		{
+			name:     "two rewrites of the id and no routed copy",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK(), bulkWriteOK()},
+			counts:   map[string]int{"k0": 1},
+			wantN:    3,
+			searched: true,
+		},
+		{
+			name:     "the id is deleted again after the rewrite: nothing is left, a copy is a routed one",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK(), {Delete: &bulkResponseItem{ID: "k0", IndexName: indexName, Status: http.StatusOK}}},
+			counts:   map[string]int{"k0": 1},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+		{
+			name: "a missing index holds no document: no search",
+			items: []bulkResponseItems{{Delete: &bulkResponseItem{
+				ID: "k0", IndexName: indexName, Status: http.StatusNotFound,
+				Error: &bulkResponseItemError{Type: "index_not_found_exception", Reason: "no such index", CausedBy: json.RawMessage(`{}`)},
+			}}},
+			wantN: 1,
+		},
+		{
+			name:     "a hard failure after a verified 404 still stops there",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkItemFailed("k1"), bulkItemOK("k2")},
+			counts:   map[string]int{},
+			wantN:    1,
+			wantCode: "key=k1 ",
+			searched: true,
+		},
+		{
+			name:     "a routed document before a hard failure is reported first",
+			items:    []bulkResponseItems{deleteNotFound("k0"), bulkItemFailed("k1")},
+			counts:   map[string]int{"k0": 1},
+			wantN:    0,
+			wantCode: ErrorCodeDeleteRoutingMismatch,
+			wantKey:  "k0",
+			searched: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDestination(t, tc.items)
+			mock := d.client.(*clientMock)
+			mock.CountIDsFunc = func(_ context.Context, index string, _ []string, _ bool) (map[string]int, error) {
+				require.Equal(t, indexName, index)
+				return tc.counts, nil
+			}
+
+			n, err := d.Write(context.Background(), testRecords(len(tc.items)))
+
+			require.Equal(t, tc.wantN, n)
+			require.Equal(t, tc.searched, len(mock.CountIDsCalls()) > 0)
+			if tc.wantCode == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tc.wantCode)
+			if tc.wantKey != "" {
+				require.Contains(t, err.Error(), "key="+tc.wantKey+" ")
+				require.Contains(t, err.Error(), indexName)
+				require.Contains(t, err.Error(), "Fix: ")
+			}
+		})
+	}
+}
+
+// TestDestination_Write_DeleteVerificationFails: when the search that tells a
+// missing document from a missed one fails, the delete is neither acknowledged
+// nor assumed done, and the error has its own code (#169).
+func TestDestination_Write_DeleteVerificationFails(t *testing.T) {
+	d := newTestDestination(t, []bulkResponseItems{bulkItemOK("k0"), deleteNotFound("k1"), deleteNotFound("k2")})
+	d.client.(*clientMock).CountIDsFunc = func(context.Context, string, []string, bool) (map[string]int, error) {
+		return nil, errors.New("search timed out")
+	}
+
+	n, err := d.Write(context.Background(), testRecords(3))
+
+	require.Equal(t, 1, n, "records before the first unverified delete are confirmed")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), ErrorCodeDeleteVerificationFailed)
+	require.Contains(t, err.Error(), "search timed out")
+	require.Contains(t, err.Error(), "key=k1 ")
+}
+
+// TestDestination_Write_DeleteVerification covers what the search is asked and
+// how its failures are read (review of #199).
+func TestDestination_Write_DeleteVerification(t *testing.T) {
+	type call struct {
+		index   string
+		ids     []string
+		refresh bool
+	}
+	run := func(t *testing.T, items []bulkResponseItems, written string, count func(call) (map[string]int, error)) (int, []call, error) {
+		t.Helper()
+		d := newTestDestination(t, items)
+		d.getIndexName = func(opencdc.Record) (string, error) { return written, nil }
+		var calls []call
+		d.client.(*clientMock).CountIDsFunc = func(_ context.Context, index string, ids []string, refresh bool) (map[string]int, error) {
+			c := call{index, append([]string(nil), ids...), refresh}
+			calls = append(calls, c)
+			return count(c)
+		}
+		n, err := d.Write(context.Background(), testRecords(len(items)))
+		return n, calls, err
+	}
+	none := func(call) (map[string]int, error) { return map[string]int{}, nil }
+
+	t.Run("every search is preceded by a refresh, whether or not the batch rewrote the id", func(t *testing.T) {
+		_, calls, err := run(t, []bulkResponseItems{deleteNotFound("k0")}, indexName, none)
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		require.True(t, calls[0].refresh, "a document another writer indexed a moment ago is not searchable until the refresh")
+
+		_, calls, err = run(t, []bulkResponseItems{deleteNotFound("k0"), bulkWriteOK()}, indexName, none)
+		require.NoError(t, err)
+		require.True(t, calls[0].refresh)
+	})
+
+	t.Run("the name written to is searched too: a document in another backing index of an alias", func(t *testing.T) {
+		items := []bulkResponseItems{{Delete: &bulkResponseItem{
+			ID: "k0", IndexName: "backing-2", Result: "not_found", Status: http.StatusNotFound,
+		}}}
+		n, calls, err := run(t, items, "the-alias", func(c call) (map[string]int, error) {
+			if c.index == "the-alias" {
+				return map[string]int{"k0": 1}, nil // in backing-1, which the delete did not reach
+			}
+			return map[string]int{}, nil
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), ErrorCodeDeleteRoutingMismatch)
+		require.Equal(t, 0, n)
+		indexes := make([]string, 0, len(calls))
+		for _, c := range calls {
+			indexes = append(indexes, c.index)
+		}
+		require.ElementsMatch(t, []string{"backing-2", "the-alias"}, indexes)
+	})
+
+	t.Run("a search that did not return everything it matched fails closed", func(t *testing.T) {
+		n, _, err := run(t, []bulkResponseItems{bulkItemOK("k0"), deleteNotFound("k1")}, indexName, func(call) (map[string]int, error) {
+			return nil, errors.New("the search matched 5 documents and returned 4: the answer is incomplete")
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), ErrorCodeDeleteVerificationFailed)
+		require.Contains(t, err.Error(), "incomplete")
+		require.Equal(t, 1, n)
+	})
+
+	t.Run("a refused search names the privileges", func(t *testing.T) {
+		n, _, err := run(t, []bulkResponseItems{deleteNotFound("k0")}, indexName, func(call) (map[string]int, error) {
+			return nil, &api.StatusError{Op: "search", Index: indexName, Status: http.StatusForbidden}
+		})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), ErrorCodeDeleteVerificationFailed)
+		require.Contains(t, err.Error(), "maintenance")
+		require.Contains(t, err.Error(), "read")
+		require.Equal(t, 0, n)
+	})
+
+	t.Run("ids are searched in chunks", func(t *testing.T) {
+		items := make([]bulkResponseItems, 2500)
+		for i := range items {
+			items[i] = deleteNotFound(fmt.Sprintf("k%d", i))
+		}
+		n, calls, err := run(t, items, indexName, none)
+		require.NoError(t, err)
+		require.Equal(t, 2500, n)
+		require.Len(t, calls, 3)
+		for _, c := range calls {
+			require.LessOrEqual(t, len(c.ids), idsPerSearch)
+		}
+	})
 }

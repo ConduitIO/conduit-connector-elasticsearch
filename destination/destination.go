@@ -153,79 +153,14 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 		// The SDK slices batch[n:], so n must never exceed len(records).
 		items = items[:len(records)]
 	}
-	for n, item := range items {
-		// Detect operation result
-		var itemResponse bulkResponseItem
-		var operationType string
-
-		switch {
-		case item.Index != nil:
-			itemResponse = *item.Index
-			operationType = "index"
-
-		case item.Create != nil:
-			itemResponse = *item.Create
-			operationType = "create"
-
-		case item.Update != nil:
-			itemResponse = *item.Update
-			operationType = "update"
-
-		case item.Delete != nil:
-			itemResponse = *item.Delete
-			operationType = "delete"
-
-		default:
-			// Invariant 1: an item we cannot read is not a confirmed write.
-			return n, fmt.Errorf(
-				"item %d: no index, create, update or delete details were found in Elasticsearch response",
-				n,
-			)
-		}
-
-		if itemResponse.Status >= 200 && itemResponse.Status < 300 {
-			continue
-		}
-		// Invariant 1: a 404 confirms only a delete (the document is already
-		// gone). For index/create/update it means nothing was stored, e.g. the
-		// index is missing and auto-creation is disabled (#154).
-		if itemResponse.Status == http.StatusNotFound && operationType == "delete" {
-			continue
-		}
-
-		// Invariant 1: ack only after Elasticsearch confirms the write. Item n
-		// failed, so exactly records[:n] are confirmed. Returning n+1 would make
-		// the SDK ack the failed record and lose it (#153).
-		if itemResponse.Error == nil {
-			return n, fmt.Errorf(
-				"item with key=%s %s failure: unknown error status: %d",
-				itemResponse.ID,
-				operationType,
-				itemResponse.Status,
-			)
-		}
-
-		return n, fmt.Errorf(
-			"item with key=%s %s failure: [%s] %s: %s",
-			itemResponse.ID,
-			operationType,
-			itemResponse.Error.Type,
-			itemResponse.Error.Reason,
-			itemResponse.Error.CausedBy,
-		)
+	// Invariant 1: a delete that answered 404 is acknowledged only if its
+	// document is gone from every shard (#169).
+	n, unconfirmed, err := confirmItems(items, len(records), len(response.Items))
+	// guard: delete-404-verified tests=^TestDestination_Write_DeleteRoutingMismatch$|^TestWrite_RoutedDeleteIsNotAcknowledged$
+	if vn, verr := d.verifyDeletes(ctx, records, items, unconfirmed); verr != nil {
+		return vn, verr
 	}
-
-	// Invariant 1: every record needs its own confirmation. A response with
-	// fewer items than the request leaves the rest unconfirmed.
-	if len(items) < len(records) {
-		return len(items), fmt.Errorf(
-			"bulk response contains %d items for %d records",
-			len(response.Items),
-			len(records),
-		)
-	}
-
-	return len(records), nil
+	return n, err
 }
 
 func (d *Destination) Teardown(context.Context) error {
@@ -321,4 +256,95 @@ func (d *Destination) executeBulkRequest(ctx context.Context, data *bytes.Buffer
 	}
 
 	return response, nil
+}
+
+// confirmItems reads the bulk response items, which are in the order of the
+// records, and returns how many records Elasticsearch confirmed, and the error
+// that stopped it at the first one it did not. unconfirmed lists, in order, the
+// deletes before that point that answered 404 without saying the index is
+// missing: the document may be gone, or may be a routed one the delete missed,
+// and only a search can tell (verifyDeletes). responseItems is how many items
+// the response held, items being cut to the batch.
+func confirmItems(items []bulkResponseItems, nRecords, responseItems int) (confirmed int, unconfirmed []int, err error) {
+	for n, item := range items {
+		// Detect operation result
+		var itemResponse bulkResponseItem
+		var operationType string
+
+		switch {
+		case item.Index != nil:
+			itemResponse = *item.Index
+			operationType = "index"
+
+		case item.Create != nil:
+			itemResponse = *item.Create
+			operationType = "create"
+
+		case item.Update != nil:
+			itemResponse = *item.Update
+			operationType = "update"
+
+		case item.Delete != nil:
+			itemResponse = *item.Delete
+			operationType = "delete"
+
+		default:
+			// Invariant 1: an item we cannot read is not a confirmed write.
+			return n, unconfirmed, fmt.Errorf(
+				"item %d: no index, create, update or delete details were found in Elasticsearch response",
+				n,
+			)
+		}
+
+		if itemResponse.Status >= 200 && itemResponse.Status < 300 {
+			continue
+		}
+		// Invariant 1: a 404 confirms only a delete (the document is already
+		// gone). For index/create/update it means nothing was stored, e.g. the
+		// index is missing and auto-creation is disabled (#154).
+		//
+		// A delete's 404 is a confirmation only if the document is gone. A
+		// document written with a routing value this connector does not send
+		// answers the delete with 404 from the wrong shard and stays (#169), so
+		// the 404 is checked below, once the whole response is read.
+		if itemResponse.Status == http.StatusNotFound && operationType == "delete" {
+			if !deletedIndexIsMissing(itemResponse) {
+				unconfirmed = append(unconfirmed, n)
+			}
+			continue
+		}
+
+		// Invariant 1: ack only after Elasticsearch confirms the write. Item n
+		// failed, so exactly records[:n] are confirmed. Returning n+1 would make
+		// the SDK ack the failed record and lose it (#153).
+		if itemResponse.Error == nil {
+			return n, unconfirmed, fmt.Errorf(
+				"item with key=%s %s failure: unknown error status: %d",
+				itemResponse.ID,
+				operationType,
+				itemResponse.Status,
+			)
+		}
+
+		return n, unconfirmed, fmt.Errorf(
+			"item with key=%s %s failure: [%s] %s: %s",
+			itemResponse.ID,
+			operationType,
+			itemResponse.Error.Type,
+			itemResponse.Error.Reason,
+			itemResponse.Error.CausedBy,
+		)
+	}
+
+	// Invariant 1: every record needs its own confirmation. A response with
+	// fewer items than the request leaves the rest unconfirmed.
+	if len(items) < nRecords {
+		return len(items), unconfirmed, fmt.Errorf(
+			"bulk response contains %d items for %d records",
+			responseItems,
+			nRecords,
+		)
+	}
+
+	return nRecords, unconfirmed, nil
 }
