@@ -123,6 +123,15 @@ func (w *Worker) start(ctx context.Context) {
 		}
 
 		response, err := w.client.Search(ctx, request)
+		if err != nil && ctx.Err() != nil {
+			// Teardown cancels the context the source was opened with (SDK
+			// v0.18.4), so a search that was in flight then fails with the
+			// cancellation. That is a stop, not a search failure: reporting
+			// it through fail would hand Read, and through it the engine, a
+			// CodeSearchFailed error on every graceful stop with retries 0.
+			sdk.Logger(ctx).Debug().Msg("worker shutting down...")
+			return
+		}
 		if err != nil || len(response.Hits.Hits) == 0 {
 			if err != nil && retries > 0 {
 				retries--
