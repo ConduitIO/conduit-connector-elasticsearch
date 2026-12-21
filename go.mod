@@ -6,7 +6,7 @@ require (
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-protocol v0.12.1
-	github.com/conduitio/conduit-connector-sdk v0.18.4
+	github.com/conduitio/conduit-connector-sdk v0.18.5
 	github.com/elastic/go-elasticsearch/v5 v5.6.1
 	github.com/elastic/go-elasticsearch/v6 v6.8.10
 	github.com/elastic/go-elasticsearch/v7 v7.17.10
