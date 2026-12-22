@@ -37,13 +37,12 @@ type Source struct {
 	position *Position
 
 	// ch carries records from the index workers to Read. Open assigns it, and
-	// Teardown must not: with source batching on, the SDK's batch middleware
-	// reads through a goroutine of its own and does not join it before calling
-	// Teardown (conduit-connector-sdk v0.18.1, source_batch.go: Teardown
-	// closes its stop channel and tears the connector down without waiting for
-	// runRead to return), so assigning this field in Teardown raced with the
-	// Read that goroutine was in. Teardown closes the channel instead, which
-	// is what wakes that Read.
+	// Teardown must not: Teardown closes the channel instead, which is what
+	// wakes a Read that is still waiting on it. (Before SDK v0.18.4 the batch
+	// middleware did not wait for its read goroutine before calling Teardown,
+	// so assigning this field there raced with Read; v0.18.4 waits, but a
+	// closed channel is still the simplest way to wake a blocked Read, and the
+	// test for the race stays valid.)
 	ch chan opencdc.Record
 	// stop cancels the workers' context. Teardown calls it so that it is
 	// bounded even when the context Open was given is still alive (invariant
@@ -66,10 +65,16 @@ type Source struct {
 
 // NewSource initialises a new source.
 func NewSource() sdk.Source {
+	return sdk.SourceWithMiddleware(newSource())
+}
+
+// newSource builds the connector's Source without the SDK middleware, so a
+// test can wrap it itself and still look at its state.
+func newSource() *Source {
 	// A new variable per source: the SDK parses the configuration into the
 	// value this points to.
 	keyEnabled := false
-	return sdk.SourceWithMiddleware(&Source{
+	return &Source{
 		config: Config{
 			DefaultSourceMiddleware: sdk.DefaultSourceMiddleware{
 				SourceWithSchemaExtraction: sdk.SourceWithSchemaExtraction{
@@ -86,7 +91,7 @@ func NewSource() sdk.Source {
 				},
 			},
 		},
-	})
+	}
 }
 
 // Config returns the source configuration. The SDK parses the connector

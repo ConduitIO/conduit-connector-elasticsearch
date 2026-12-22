@@ -421,6 +421,21 @@ var acceptedChanges = map[string][]acceptedChange{
 		},
 		{"payloadAvro", "", "AgI="},
 	},
+	// conduit-commons v0.14.0 (through SDK v0.18.4) no longer rounds a decimal
+	// to the schema's scale while encoding: 1/3 against decimal(10,2) is
+	// refused instead of written as 0.33 (invariant 6: never silently mangle).
+	// Only the test's own encode step is affected. The destination decodes
+	// Avro and never encodes a decimal, and the source writes raw JSON, so no
+	// record the connector handles changes; the rest of the case runs on the
+	// frozen hamba/avro bytes and is compared unchanged.
+	"decimal-rounding": {
+		{"payloadAvro", "AiE=", ""},
+		{
+			"encodeError",
+			"",
+			"failed to marshal data with schema equivalence.decimal-rounding.payload:1 (id: 215): could not marshal into avro: avro decimal value is not representable in its schema: field \"f\": the value needs a non-terminating decimal expansion, the schema is decimal(10,2); fix: round the value to at most 2 fractional digits before encoding",
+		},
+	},
 	// The codec now wraps the field-level marshal error.
 	"map-int-keys": {{
 		"encodeError",
